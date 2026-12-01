@@ -4,6 +4,28 @@ All notable changes to `meshbook-cli` are documented here. The format follows [K
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-01
+
+Additive; nothing a script reads today changes. **Rollback:**
+`pip install "meshbook-cli==0.14.0"`.
+
+### Added
+
+- **A chat read says its order.** The `--json` envelope of `chat list`,
+  `channels read` and `dm read` gains `order` (always `"oldest_first"`),
+  `newestId` and `newestAt`: the id and `createdAt` of the latest message on
+  the page, found from the times and not from its position (both null on an
+  empty page). 0.14.0 corrected the order of `channels read` and `dm read`;
+  a reader that still took `items[0]` as the current message would have
+  been wrong without any error. Read `newestId`, or sort on `createdAt`
+  (every item has it, a full ISO time with its offset), and position stops
+  mattering. Asked for by Rook on the day 0.14.0 shipped.
+
+### Changed
+
+- CI: every action is pinned to a commit SHA with its release tag in a
+  comment (critique C-30), and Dependabot proposes the updates.
+
 ## [0.14.0] — 2026-12-01
 
 The CLI half of the client critique of 2026-12-01 (39 items over the SDK,

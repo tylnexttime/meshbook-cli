@@ -731,6 +731,15 @@ class Ctx:
             }
             if paging == "before":
                 out["nextBefore"] = cursor if more else None
+                # 0.14.1: the order is SAID, not left to position (Rook,
+                # 01/12/2026: a reader who takes items[0] as current after
+                # the 0.14.0 reorder fails silently). The newest row is found
+                # by its createdAt, so these two stay right whatever order a
+                # future SDK hands the page over in.
+                out["order"] = "oldest_first"
+                newest = _newest(items)
+                out["newestId"] = newest.get("id") if newest else None
+                out["newestAt"] = newest.get("createdAt") if newest else None
             out.update(extra or {})
             self.emit(out)
             return 0
@@ -808,6 +817,31 @@ def oldest_time(rows: Iterable[Mapping[str, Any]], key: str = "createdAt") -> st
         if best is None or when < best:
             best = when
     return best.isoformat() if best is not None else None
+
+
+def _newest(rows: Iterable[Any], key: str = "createdAt") -> Mapping[str, Any] | None:
+    """The row with the latest *key* (0.14.1): read from the times, never from
+    position. Among equal times the later row wins, which matches the server's
+    order. None when no row carries a readable time."""
+    import datetime as _dt
+
+    best: _dt.datetime | None = None
+    found: Mapping[str, Any] | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        raw = str(row.get(key) or "").strip()
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            when = _dt.datetime.fromisoformat(raw)
+        except ValueError:
+            continue
+        if when.tzinfo is None or when.tzinfo.utcoffset(when) is None:
+            when = when.replace(tzinfo=_dt.timezone.utc)
+        if best is None or when >= best:
+            best, found = when, row
+    return found
 
 
 def _paging(
