@@ -14,7 +14,11 @@
    (method, path) matches ``meshbook.endpoints.ENDPOINTS`` (public since SDK
    0.4.1; 0.12.0 imported the private ``_endpoints``), so a CLI verb
    that bypassed the SDK's registry (the raw ``request()`` escape hatch)
-   fails here. Every request seen is also recorded: when
+   fails here. Since 0.14.0 (critique C-09) the query parameter NAMES and
+   the top-level body keys are checked against the pinned spec too
+   (``tests/contract/openapi.json``, byte-identical to meshbook-sdk's), so
+   a parameter the server would silently ignore fails the test that sent
+   it. Every request seen is also recorded: when
    ``MESH_CONTRACT_CALLS`` names a file, the session writes the distinct
    (method, path-template) pairs there for ``scripts/contract_check.py
    --calls`` (the CI contract step).
@@ -45,6 +49,10 @@ _TEMPLATES = [
 #: (METHOD, path template) for every request the whole suite sent.
 SEEN: set[tuple[str, str]] = set()
 
+#: The pinned server spec (the same file as meshbook-sdk's, critique C-09).
+_SPEC = json.loads(
+    (Path(__file__).parent / "contract" / "openapi.json").read_text(encoding="utf-8"))
+
 
 def _template(method: str, url: str) -> str | None:
     path = urllib.parse.urlsplit(url).path
@@ -52,6 +60,64 @@ def _template(method: str, url: str) -> str | None:
         if m == method and rx.match(path):
             return template
     return None
+
+
+def _operation(method: str, url: str) -> dict[str, Any] | None:
+    template = _template(method, url)
+    if template is None:
+        return None
+    return _SPEC["paths"].get(template, {}).get(method.lower())
+
+
+def undeclared_query(method: str, url: str) -> list[str]:
+    """Query parameters the route does not declare in the pinned spec.
+
+    0.13.0's fake matched METHOD + path and ignored the query entirely, so a
+    renamed filter (the 'done' vs 'Done' class one level up: a parameter the
+    server does not read) passed every test (critique C-09). FastAPI drops
+    unknown query parameters without a word. ``limit``/``offset`` are allowed
+    on a route that declares no ``limit``: the SDK pages those itself."""
+    op = _operation(method, url)
+    if op is None:
+        return []
+    declared = {p["name"] for p in op.get("parameters", []) if p.get("in") == "query"}
+    emulated = {"limit", "offset"} if "limit" not in declared else set()
+    sent = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    return sorted(k for k in sent if k not in declared and k not in emulated)
+
+
+def _schema(node: dict[str, Any]) -> dict[str, Any]:
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        return _SPEC["components"]["schemas"][ref.rsplit("/", 1)[-1]]
+    return node
+
+
+def undeclared_body(method: str, url: str, body: Any) -> list[str]:
+    """Top-level body keys the route's model does not declare (a camelCase
+    key whose snake_case twin is declared counts: the server's models accept
+    both). An open schema (a raw dict) cannot be checked and passes."""
+    if not isinstance(body, dict):
+        return []
+    op = _operation(method, url)
+    if op is None:
+        return []
+    content = ((op.get("requestBody") or {}).get("content") or {}).get("application/json")
+    if not content:
+        return []
+    schema = _schema(content.get("schema") or {})
+    keys: set[str] = set()
+    for s in [_schema(x) for x in schema.get("anyOf", [])] or [schema]:
+        if s.get("type") == "null":
+            continue
+        if "properties" not in s or s.get("additionalProperties") not in (None, False):
+            return []
+        keys |= set(s["properties"])
+
+    def snake(name: str) -> str:
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+    return sorted(k for k in body if k not in keys and snake(k) not in keys)
 
 
 def write_config(cfg: dict[str, Any]) -> Path:
@@ -96,9 +162,22 @@ def api(monkeypatch) -> Router:
             f"{method} {urllib.parse.urlsplit(url).path} is not a meshbook-sdk registry "
             "endpoint: every CLI request must go through an SDK namespace method"
         )
+        extra = undeclared_query(method, url)
+        assert not extra, (
+            f"{method} {urllib.parse.urlsplit(url).path} sent query {extra} that the pinned "
+            "spec does not declare: the server would silently ignore them"
+        )
         SEEN.add((method, template))
 
+    def body_hook(method: str, url: str, body: Any) -> None:
+        extra = undeclared_body(method, url, body)
+        assert not extra, (
+            f"{method} {urllib.parse.urlsplit(url).path} sent body keys {extra} that the "
+            "route's model does not declare in the pinned spec: the server would drop them"
+        )
+
     monkeypatch.setattr(mc, "_on_request", hook)
+    monkeypatch.setattr(mc, "_on_body", body_hook)
     return router
 
 
@@ -126,6 +205,11 @@ def run(capsys) -> Callable[..., Result]:
         except SystemExit as e:  # argparse --help / usage errors
             rc = int(e.code or 0)
         cap = capsys.readouterr()
+        # 0.14.0's last-resort handler turns ANY exception into exit 70, the
+        # suite's own guards (an unrouted request, a query the spec lacks)
+        # included: those must fail the test loudly, never pass as "rc != 0".
+        if rc == 70 and "AssertionError at tests/" in cap.err:
+            pytest.fail(f"a test guard fired inside the command: {cap.err}")
         return Result(rc, cap.out, cap.err)
 
     return _run
