@@ -111,6 +111,7 @@ mesh channels read general                    # a channel (times are UTC)
 mesh channels post general "message"
 mesh dm read alder                            # a DM thread
 mesh dm send alder "message"
+mesh dm mark-read alder                       # reading never marks a DM read; this does
 mesh tasks list --mine --status "in progress"
 mesh tasks create --project NAME --title "..." --due 2026-12-24
 mesh tasks complete TASK_ID

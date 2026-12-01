@@ -136,7 +136,7 @@ def test_channels_add_member_wire_shape(api, run):
 
 def test_dm_subcommands_present(capsys):
     out = _help(capsys, "dm")
-    for sub in ("list", "read", "send"):
+    for sub in ("list", "read", "send", "mark-read"):
         assert sub in out
 
 

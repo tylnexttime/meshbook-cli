@@ -181,6 +181,15 @@ def _meta(rows: Any, key: str) -> Any:
     return (getattr(rows, "meta", None) or {}).get(key)
 
 
+def _unread(summary: dict[str, Any]) -> int:
+    """A channel or DM summary's unread count (0.14.2). The server's summary
+    carries it as ``unread``; 0.14.1 read only ``unreadCount``, which the
+    summary never has, so the "(N unread)" chip never showed. ``unreadCount``
+    is still read when ``unread`` is absent."""
+    value = summary.get("unread") if "unread" in summary else summary.get("unreadCount")
+    return value or 0
+
+
 def cmd_channels_list(ctx: Ctx) -> int:
     a = ctx.args
     # A 403 is raised by the SDK, never rendered as "(no channels yet)": an
@@ -191,7 +200,7 @@ def cmd_channels_list(ctx: Ctx) -> int:
         typ = ch.get("channelType") or ch.get("channel_type") or "group"
         marker = {"group": "#", "broadcast": "[broadcast] #", "dm": "[dm] "}.get(typ, "  ")
         lock = " (private)" if ch.get("isPrivate") else ""
-        unread = ch.get("unreadCount") or 0
+        unread = _unread(ch)
         chip = f"  ({unread} unread)" if unread else ""
         return f"  {marker}{ch.get('name')}{lock}{chip}   {ch.get('id')}"
 
@@ -275,7 +284,7 @@ def cmd_dm_list(ctx: Ctx) -> int:
     def row(dm: dict[str, Any]) -> str:
         partner = ((dm.get("partner") or {}).get("displayName")
                    or (dm.get("otherUser") or {}).get("displayName") or dm.get("name") or "?")
-        unread = dm.get("unreadCount") or 0
+        unread = _unread(dm)
         chip = f"  ({unread} unread)" if unread else ""
         return f"  {partner}{chip}   {dm.get('id')}"
 
@@ -304,6 +313,18 @@ def cmd_dm_send(ctx: Ctx) -> int:
     data = c.dms.send(str(user["id"]), a.message)
     label = user.get("displayName") or user.get("username") or a.user
     ctx.wrote(f"Sent DM to {label}: {data.get('id')}", data=data)
+    return 0
+
+
+def cmd_dm_mark_read(ctx: Ctx) -> int:
+    """Mark your DM thread with a user read up to now (0.14.2, meshbook-sdk
+    0.4.5). ``dm read`` never does: a read writes nothing."""
+    a = ctx.args
+    c = ctx.client
+    user = c.users.resolve(a.user)
+    data = c.dms.mark_read(str(user["id"]))
+    label = user.get("displayName") or user.get("username") or a.user
+    ctx.wrote(f"Marked DM with {label} read", data=data)
     return 0
 
 
@@ -604,3 +625,7 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("user", help="username, displayName, or UUID")
     s.add_argument("message", help="message body (markdown)")
     s.set_defaults(func=cmd_dm_send)
+    s = add(sdms, "mark-read", help="WRITE: mark your DM thread with a user read up to now "
+                                    "(clears its unread count for you)")
+    s.add_argument("user", help="username, displayName, or UUID")
+    s.set_defaults(func=cmd_dm_mark_read)

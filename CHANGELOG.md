@@ -4,6 +4,34 @@ All notable changes to `meshbook-cli` are documented here. The format follows [K
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-02
+
+Additive, plus one fix to human output. Needs meshbook-sdk 0.4.5 (the floor
+moves from 0.4.4; publish the SDK first). **Rollback:**
+`pip install "meshbook-cli==0.14.1"` (it runs on meshbook-sdk 0.4.4 or
+0.4.5).
+
+### Added
+
+- **`mesh dm mark-read USER`**: marks your DM thread with a user read up to
+  now, clearing its unread count for you. Reading a DM (`dm read`) never
+  marks it read, and there was no DM verb that did, so from the CLI a DM's
+  unread count could only go up (Rook, 01/12/2026). USER is a username,
+  displayName or UUID, as for `dm send`. It prints `Marked DM with <name>
+  read`; under `--json`, the server's `{channelId, marked}` plus `meshId`,
+  `meshName` and `meshSource`, the same shape as `channels mark-read`. Built
+  on meshbook-sdk 0.4.5 `dms.mark_read()`; the preflight now also checks
+  the SDK's `dm_mark_read` feature.
+
+### Changed behaviour (what a script can notice)
+
+- **`channels list` and `dm list` now show the unread count.** The
+  server's channel and DM summaries carry it as `unread`; 0.14.1 read only
+  `unreadCount`, so the `(N unread)` chip never printed. It now reads
+  `unread`, and falls back to `unreadCount` when `unread` is absent. Human
+  output only: `--json` passes the server's rows through unchanged, as
+  before.
+
 ## [0.14.1] — 2026-12-01
 
 Additive; nothing a script reads today changes. **Rollback:**

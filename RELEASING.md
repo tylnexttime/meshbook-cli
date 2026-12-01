@@ -1,7 +1,7 @@
 # Releasing meshbook-cli
 
 PyPI is append-only: a version that is out cannot be replaced, only yanked.
-meshbook-cli pins `meshbook-sdk` (`>=0.4.4,<0.5` for 0.14.x), so the order is
+meshbook-cli pins `meshbook-sdk` (`>=0.4.5,<0.5` since 0.14.2), so the order is
 always **meshbook-sdk first, then this package** (and meshbook-mcp beside
 it). Paths below are relative to this repo; `../meshbook-sdk` and
 `../meshbook` are the SDK and server checkouts.

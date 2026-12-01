@@ -21,7 +21,7 @@ import re
 import sys
 
 #: Keep in step with the ``meshbook-sdk`` range in pyproject.toml (a test checks).
-MIN_SDK = (0, 4, 4)
+MIN_SDK = (0, 4, 5)
 #: The first SDK version this CLI does NOT support (the range's upper bound).
 MAX_SDK = (0, 5)
 EXIT_SDK_MISSING = 3
@@ -31,11 +31,12 @@ STATE = "MESHBOOK_SDK_MISSING"
 #: (``meshbook.FEATURES``). Checked INSTEAD of the version number when the
 #: SDK publishes them: an editable SDK installed at 0.4.2 and pulled to
 #: 0.4.4 reported 0.4.2 from stale install metadata, and 0.13.0's preflight
-#: refused a perfectly good SDK with exit 3 (critique C-18).
+#: refused a perfectly good SDK with exit 3 (critique C-18). 0.14.2 adds
+#: ``dm_mark_read`` (meshbook-sdk 0.4.5, for ``mesh dm mark-read``).
 NEEDED_FEATURES = frozenset({
     "vocab", "mesh_info", "write_evidence", "partial_write", "before_cursor_hint",
     "event_defaults", "times", "credential_status", "drop_bearer", "running_version",
-    "contacts_company", "error_details",
+    "contacts_company", "error_details", "dm_mark_read",
 })
 
 

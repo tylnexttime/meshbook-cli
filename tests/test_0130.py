@@ -36,12 +36,12 @@ def test_every_sdk_requirement_has_the_floor():
     specs = _sdk_specs()
     assert len(specs) == 3, specs
     for spec in specs:
-        assert ">=0.4.4,<0.5" in spec, spec  # 0.14.0: the floor is 0.4.4
+        assert ">=0.4.5,<0.5" in spec, spec  # 0.14.2: the floor is 0.4.5 (dms.mark_read)
 
 
 def test_the_cli_docstring_states_the_same_floor():
     text = (ROOT / "mesh" / "cli.py").read_text(encoding="utf-8")
-    assert "meshbook-sdk (>=0.4.4,<0.5)" in text
+    assert "meshbook-sdk (>=0.4.5,<0.5)" in text
 
 
 def test_the_changelog_carries_a_rollback_pin_and_the_readme_exit_4():

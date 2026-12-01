@@ -584,7 +584,7 @@ def test_c30_c31_ci_is_least_privilege_and_publishes_the_tested_build():
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     top = text.split("\njobs:", 1)[0]
     assert re.search(r"^permissions:\s*\n\s+contents: read", top, re.M)
-    assert "lowest" in text and "meshbook-sdk==0.4.4" in text          # the floor, exactly
+    assert "lowest" in text and "meshbook-sdk==0.4.5" in text          # the floor, exactly
     assert "upload-artifact" in text and "download-artifact" in text   # build once, publish it
     assert "--same-as" in text                                          # one snapshot, not three
     publish = text.split("publish:", 1)[1]
