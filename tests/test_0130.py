@@ -16,7 +16,6 @@ floor), C-12 (verb names, routing, opt-in --ids), C-13 (dismiss), C-16
 from __future__ import annotations
 
 import re
-from importlib.metadata import version
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,19 +29,19 @@ def _sdk_specs() -> list[str]:
     return re.findall(r'"(meshbook-sdk(?:\[agent\])?[^"]*)"', text)
 
 
-def test_every_sdk_requirement_has_the_043_floor():
+def test_every_sdk_requirement_has_the_floor():
     """The write verbs are SDK 0.4.3 surface: with the old floor, pip could
     resolve 0.4.2 and `mesh notifications mark-read` would die with an
     AttributeError. Runtime, [agent] and [dev] all say so."""
     specs = _sdk_specs()
     assert len(specs) == 3, specs
     for spec in specs:
-        assert ">=0.4.3,<0.5" in spec, spec
+        assert ">=0.4.4,<0.5" in spec, spec  # 0.14.0: the floor is 0.4.4
 
 
 def test_the_cli_docstring_states_the_same_floor():
     text = (ROOT / "mesh" / "cli.py").read_text(encoding="utf-8")
-    assert "meshbook-sdk (>=0.4.3,<0.5)" in text
+    assert "meshbook-sdk (>=0.4.4,<0.5)" in text
 
 
 def test_the_changelog_carries_a_rollback_pin_and_the_readme_exit_4():
@@ -50,13 +49,17 @@ def test_the_changelog_carries_a_rollback_pin_and_the_readme_exit_4():
     sec = re.search(r"^## \[0\.13\.0\].*?(?=^## \[)", log, re.M | re.S)
     assert sec and "meshbook-cli==0.12.4" in sec.group(0)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "`4` (the notification write verbs" in readme
+    assert "| `4` | partly done: the server was asked" in readme   # 0.14.0: one exit table
     assert "| `4` | the server was asked" in readme
 
 
 def test_the_installed_sdk_meets_the_043_floor():
-    major, minor, patch = (int(x) for x in version("meshbook-sdk").split(".")[:3])
-    assert (major, minor) == (0, 4) and patch >= 3
+    # The RUNNING SDK's version (0.14.0, critique C-18): installed metadata
+    # is stale on an editable install, which is what this test used to read.
+    import meshbook
+
+    major, minor, patch = (int(x) for x in meshbook.VERSION.split(".")[:3])
+    assert (major, minor) == (0, 4) and patch >= 4
 
 
 # ─── shared setup ───────────────────────────────────────────────────────
@@ -145,7 +148,9 @@ def test_the_bare_listing_is_byte_identical_to_0124(api, run, argv):
     api.add("GET", "/api/notifications", ok_list(GOLDEN_ROWS, total=12, limit=5, offset=0))
     r = run(*argv)
     assert r.rc == 0 and r.err == ""
-    assert r.out == GOLDEN_0124
+    # 0.14.0 (critique C-13) appends ONE line saying the time column is UTC;
+    # every line 0.12.4 printed is still byte-identical, in the same order.
+    assert r.out == GOLDEN_0124 + "  (times are UTC)\n"
 
 
 def test_the_listeners_json_listing_is_byte_identical_to_0124(api, run):

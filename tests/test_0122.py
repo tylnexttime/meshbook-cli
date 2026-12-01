@@ -442,7 +442,7 @@ def test_members_list_json_is_the_listing_envelope(api, run):
     assert j["hasMore"] is False and j["limit"] is None and j["offset"] is None
     assert j["paging"] == "none"
     assert j["mesh"] == "Test Mesh" and j["meshId"] == MESH
-    assert j["members"] == [wren]            # the 0.12.1 key, kept for one minor
+    assert "members" not in j                # the 0.12.1 key: removed in 0.14.0 (§106)
 
 
 def test_chat_list_reports_limit_and_a_null_offset(api, run):
@@ -558,7 +558,7 @@ def test_attendee_not_found_suggests_the_close_member(api, run):
     api.add("GET", "/api/users", ok_list([CHRIS, ALDER]))
     r = run("events", "create", "--title", "X", "--start", "2026-10-22 10:00", "--force",
             "--attendee", "user:Chris Tyl")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17): user_not_found is nothing-sent
     assert "Did you mean Christopher Tyl (@chris)?" in r.err
     assert not api.calls("POST", CAL)
     e = run("--json", "events", "create", "--title", "X", "--start", "2026-10-22 10:00",
@@ -570,7 +570,7 @@ def test_attendee_not_found_suggests_the_close_member(api, run):
 def test_no_suggestion_when_nothing_is_close(api, run):
     api.add("GET", "/api/users", ok_list([CHRIS, ALDER]))
     r = run("tasks", "list", "--assignee", "Zebediah")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17): user_not_found is nothing-sent
     assert "did you mean" not in r.err.lower()
     assert "mesh members list" in r.err
 

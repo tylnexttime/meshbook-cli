@@ -188,7 +188,7 @@ def test_revoke_clears_agent_mode(bench, api, run):
     write_config({"base": BASE, "auth_mode": "agent", "token": "mb_token_x"})
     api.add("POST", TOKEN_PATH, {"access_token": _fake_jwt(int(time.time()) + 300)})
     api.add("DELETE", "/api/me/agent-credentials", ok({"revoked": True}))
-    r = run("agent", "revoke")
+    r = run("agent", "revoke", "--yes")
     assert r.rc == 0, r.err
     assert "auth_mode" not in read_config()
     assert read_config()["token"] == "mb_token_x"

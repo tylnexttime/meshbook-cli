@@ -146,7 +146,7 @@ def test_a_write_whose_answer_was_lost_says_check_before_retry(api, run):
     generic network advice ("check connectivity") would invite a duplicate."""
     api.add("POST", f"/api/entities/mesh/{MESH}/chat", _CutOff(b""))
     r = run("--json", "chat", "post", "hello")
-    assert r.rc == 1
+    assert r.rc == 5  # 0.14.0 (C-17): outcome unknown is exit 5
     e = r.err_json()["error"]
     assert (e["code"], e["hintCode"]) == ("network_error", "check_before_retry")
     assert "check" in e["hint"] and "before" in e["hint"]
@@ -287,14 +287,17 @@ def test_a_short_page_offers_no_more(api, run):
 
 
 def test_channels_read_pages_by_before(api, run):
-    rows = _msgs("2026-10-19T09:00:00+00:00", "2026-10-19T08:00:00+00:00")
+    # The server answers the newest page OLDEST FIRST (critique C-02), and a
+    # channel named by UUID is read once for its mesh (SDK 0.4.4, C-01).
+    api.add("GET", f"/api/channels/{CH1}", ok({"id": CH1, "name": "general", "meshId": MESH}))
+    rows = _msgs("2026-10-19T08:00:00+00:00", "2026-10-19T09:00:00+00:00")
     api.add("GET", CHAN, ok_list(rows, total=2))
     r = run("channels", "read", CH1, "--limit", "2", "--before", "2026-10-20T00:00:00+00:00")
     assert r.rc == 0, r.err
     assert "before" in api.query(api.one("GET", CHAN))
     assert "more: --before 2026-10-19T08:00:00+00:00" in r.out
-    # displayed oldest first
-    assert r.out.index("msg 1") < r.out.index("msg 0")
+    # displayed oldest first: the last message line is the newest
+    assert r.out.index("msg 0") < r.out.index("msg 1")
 
 
 def test_dm_read_pages_by_before(api, run):
@@ -563,4 +566,5 @@ def test_sdk_python_wording_never_reaches_the_terminal(capsys, code, hint, must,
         rc = report_error(MeshbookError(code, sdk_msg, hint=hint), as_json=as_json)
         err = capsys.readouterr().err
         assert must in err and must_not not in err, err
-        assert rc in (2, 3) if code != "pending_key" else rc == 1
+        # 0.14.0 (C-17): pending_key is in meshbook-sdk's NOTHING_SENT_CODES.
+        assert rc in (2, 3)

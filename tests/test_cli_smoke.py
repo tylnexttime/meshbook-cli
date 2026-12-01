@@ -161,7 +161,7 @@ def test_resolve_channel_strips_hash(api, run):
     assert run("channels", "read", "#BUGS").rc == 0
     assert api.calls("GET", f"/api/channels/{CH1}/messages")
     r = run("channels", "read", "nope")
-    assert r.rc == 1 and "No channel matching" in r.err
+    assert r.rc == 2 and "No channel matching" in r.err
 
 
 @pytest.mark.parametrize("group,subs", [
@@ -207,7 +207,9 @@ def test_tasks_complete_wire_shape(api, run):
 
 
 def test_leads_move_wire_shape(api, run):
-    api.add("POST", f"/api/leads/{LEAD}/move-stage", ok({"id": LEAD}))
+    # The server's real answer (meshbook-sdk 0.4.4 checks for leadId).
+    api.add("POST", f"/api/leads/{LEAD}/move-stage",
+            ok({"leadId": LEAD, "fromStageId": None, "toStageId": SID, "stageKind": "open"}))
     r = run("leads", "move", LEAD, SID)
     assert r.rc == 0, r.err
     assert api.body(api.one("POST", f"/api/leads/{LEAD}/move-stage")) == {"stageId": SID}
@@ -260,7 +262,7 @@ def test_members_accept_wire_shape(api, run):
 
 
 def test_tasks_log_wire_shape_defaults_today(api, run):
-    api.add("POST", "/api/task-time-logs", ok({}))
+    api.add("POST", "/api/task-time-logs", ok({"id": "abababab-0000-0000-0000-000000000001"}))
     r = run("tasks", "log", T1, "--hours", "2.5")
     assert r.rc == 0, r.err
     body = api.body(api.one("POST", "/api/task-time-logs"))
@@ -414,7 +416,7 @@ def test_agent_status_wire(api, run):
 
 def test_agent_revoke_wire(api, run):
     api.add("DELETE", "/api/me/agent-credentials", ok({"revoked": True}))
-    r = run("agent", "revoke")
+    r = run("agent", "revoke", "--yes")
     assert r.rc == 0, r.err
     assert api.one("DELETE", "/api/me/agent-credentials")
 

@@ -50,8 +50,12 @@ def test_cp1252_control_shows_the_test_can_fail(api, monkeypatch):
     api.add("GET", f"/api/entities/mesh/{MESH}/chat", ok_list([EMOJI_MSG]))
     _cp1252_streams(monkeypatch)
     monkeypatch.setattr(cli, "configure_stdio", lambda: None)
-    with pytest.raises(UnicodeEncodeError):
-        cli.main(["chat", "list"])
+    # 0.14.0 (C-17): the crash is caught by the last-resort handler, so it is
+    # exit 70 naming the exception instead of a traceback; still a failure.
+    rc = cli.main(["chat", "list"])
+    sys.stderr.flush()
+    assert rc == 70
+    assert "UnicodeEncodeError" in sys.stderr.buffer.getvalue().decode("cp1252")
 
 
 def test_cp1252_subprocess_pipe(tmp_path):
@@ -226,8 +230,15 @@ def test_projects_status_filter_uses_server_vocabulary(api, run):
     api.add("GET", "/api/projects", ok_list([]))
     assert run("projects", "list", "--status", "active").rc == 0
     assert api.query(api.one("GET", "/api/projects"))["statusFilter"] == "active"
-    r = run("projects", "list", "--status", "Active")
+    # 0.14.0 (critique C-05): matched the SDK's way, any case, so "Active"
+    # is the `active` filter (as in meshbook-sdk and meshbook-mcp) ...
+    assert run("projects", "list", "--status", "Active").rc == 0
+    assert api.query(api.calls("GET", "/api/projects")[-1])["statusFilter"] == "active"
+    # ... and a project STATUS that is not a filter is still refused, nothing sent.
+    n = len(api.calls("GET", "/api/projects"))
+    r = run("projects", "list", "--status", "Planning")
     assert r.rc == 2                               # refused, not silently ignored
+    assert len(api.calls("GET", "/api/projects")) == n
 
 
 def test_dm_read_reports_a_403_instead_of_user_not_found(api, run):
@@ -244,16 +255,16 @@ def test_channel_by_uuid_reports_a_403_instead_of_no_match(api, run):
     """0.11's _resolve_channel turned any error on GET /api/channels/<uuid> into
     "No channel matching ...".
 
-    Since meshbook-sdk 0.4.1 a UUID is used as given, with no lookup GET, so the
-    403 now comes from the messages call itself. It must still be reported as
-    the server's 403, never as "no match". (0.12.0's version of this test
-    routed the lookup GET, which 0.4.1 no longer sends.)"""
+    Since meshbook-sdk 0.4.4 a UUID is read once (GET /api/channels/{id}, to
+    learn its mesh: critique C-01), then the 403 comes from the messages call.
+    It must still be reported as the server's 403, never as "no match"."""
+    api.add("GET", f"/api/channels/{CH1}", ok({"id": CH1, "name": "secret", "meshId": MESH}))
     api.add("GET", f"/api/channels/{CH1}/messages", err(403, "forbidden", "Private channel"))
     r = run("channels", "read", CH1)
     assert r.rc == 1
     assert "Private channel" in r.err
     assert "no channel" not in r.err.lower() and "not found" not in r.err.lower()
-    assert not api.calls("GET", f"/api/channels/{CH1}")      # no lookup GET
+    api.one("GET", f"/api/channels/{CH1}")                     # one mesh lookup, cached
     api.one("GET", f"/api/channels/{CH1}/messages")
     j = run("--json", "channels", "read", CH1)
     assert j.rc == 1
@@ -268,7 +279,7 @@ def test_ambiguous_display_name_is_refused_not_guessed(api, run):
         {"id": U1, "username": "sam_a", "displayName": "Sam"},
         {"id": U2, "username": "sam_b", "displayName": "Sam"}]))
     r = run("dm", "send", "Sam", "hello")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17)
     assert "sam_a" in r.err and "sam_b" in r.err
     assert not [q for q in api.requests if q.get_method() == "POST"]
 

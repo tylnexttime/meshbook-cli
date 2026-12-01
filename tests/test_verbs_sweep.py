@@ -80,10 +80,12 @@ def test_chat_attach_react_unreact(api, run, tmp_path):
     api.add("POST", f"/api/chat-messages/{MSG}/attachments/json",
             ok({"id": A1, "filename": "note.txt", "byteSize": 2, "mimeType": "text/plain"}))
     assert run("chat", "attach", MSG, str(f)).rc == 0
-    api.add("POST", f"/api/chat-messages/{MSG}/reactions", ok({}))
+    api.add("POST", f"/api/chat-messages/{MSG}/reactions",
+            ok({"messageId": MSG, "emoji": "✅", "added": True}))
     assert run("chat", "react", MSG, "✅").rc == 0
     assert api.body(api.one("POST", f"/api/chat-messages/{MSG}/reactions")) == {"emoji": "✅"}
-    api.add("DELETE", f"/api/chat-messages/{MSG}/reactions/%E2%9C%85", ok({}))
+    api.add("DELETE", f"/api/chat-messages/{MSG}/reactions/%E2%9C%85",
+            ok({"messageId": MSG, "emoji": "✅", "removed": True}))
     r = run("chat", "unreact", MSG, "✅")
     assert r.rc == 0, r.err
 
@@ -111,7 +113,7 @@ def test_channels_post_reply_remove_member(api, run):
 def test_channels_reply_to_a_feed_message_is_refused(api, run):
     api.add("GET", f"/api/chat-messages/{MSG}", ok({"id": MSG, "channelId": None}))
     r = run("channels", "reply", MSG, "re")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17): not_channel_message, nothing sent
     assert "chat.post" in r.err or "not in a channel" in r.err
 
 

@@ -59,7 +59,7 @@ def test_config_mesh_is_the_default_and_is_named(api, run):
 def test_unknown_mesh_name_refuses_before_any_write(api, run):
     _two_meshes(api)
     r = run("--mesh", "Nowhere", "chat", "post", "hi")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17): mesh_not_found, nothing sent
     assert "No mesh matching 'Nowhere'" in r.err
     assert not [q for q in api.requests if q.get_method() == "POST"]
 
@@ -68,7 +68,7 @@ def test_ambiguous_mesh_name_refuses(api, run):
     api.add("GET", "/api/meshes", ok_list([
         {"id": MESH, "name": "Twin", "meshType": "x"}, {"id": MESH2, "name": "twin", "meshType": "x"}]))
     r = run("--json", "--mesh", "TWIN", "chat", "post", "hi")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17): mesh_ambiguous, nothing sent
     assert r.err_json()["error"]["code"] == "mesh_ambiguous"
 
 

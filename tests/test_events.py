@@ -73,7 +73,7 @@ def test_duplicate_guard_refuses_same_title_and_start(api, run):
     api.add("GET", CAL, ok_list([_event(title="  standup ", startAt=start.isoformat())]))
     r = run("events", "create", "--title", "Standup", "--start", "2026-10-21 09:00",
             "--tz", "Australia/Sydney")
-    assert r.rc == 1
+    assert r.rc == 2  # 0.14.0 (C-17): duplicate_event, nothing sent
     assert "already starts" in r.err and "--force" in r.err
     assert not api.calls("POST", CAL)
 

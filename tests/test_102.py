@@ -77,18 +77,22 @@ def test_tasks_update_conflicting_flags(api, run):
 
 
 def test_tasks_list_shows_priority_due_and_sorts(api, run):
+    """The server sorts (§102.5); the page is shown in the server's order.
+    meshbook-sdk 0.4.4 stopped re-sorting it client-side by a rule that
+    differed from the server's for `due` (critique C-33), so the fake answers
+    in the server's own order, as the real route does."""
     api.add("GET", "/api/tasks", ok_list([
-        {"id": "t2", "title": "Later", "status": "NotStarted", "priority": "Low",
-         "dueDate": "2026-11-30"},
         {"id": "t1", "title": "Soon", "status": "InProgress", "priority": "Urgent",
          "dueDate": "2026-10-20"},
+        {"id": "t2", "title": "Later", "status": "NotStarted", "priority": "Low",
+         "dueDate": "2026-11-30"},
         {"id": "t3", "title": "Someday", "status": "NotStarted", "priority": "Normal"},
     ], total=3))
     r = run("tasks", "list", "--sort", "due")
     assert r.rc == 0, r.err
     assert api.query(api.one("GET", "/api/tasks"))["sort"] == "due"
     lines = [x for x in r.out.splitlines() if x.strip().startswith("[")]
-    assert [x.split()[-2] for x in lines] == ["Soon", "Later", "Someday"]  # undated last
+    assert [x.split()[-2] for x in lines] == ["Soon", "Later", "Someday"]  # the server's order
     assert "Urgent" in lines[0] and "due 2026-10-20" in lines[0]
     assert "3 of 3" in r.out
 

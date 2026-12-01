@@ -20,16 +20,20 @@ ROOT = Path(__file__).resolve().parent.parent
 KNOWN_EXTRAS = {
     "activeMeshId": "meshes list: which row is active",
     "mesh": "members list: the mesh's name",
-    "meshId": "members list: the mesh's id",
+    "meshId": "members list: the mesh's id; channels read / dm read (0.14.0): the mesh read",
+    "channelId": "channels read / dm read (0.14.0): the channel read",
     "pendingInvites": "members list: invitations not yet answered",
     "pendingRequests": "members list: join requests not yet answered",
     "semantic": "chat search: false when the embedding arm was down",
     "truncated": "events list: the server capped an expanded window",
     "expanded": "events list: occurrences rather than series",
     "tz": "events list: the zone the window was read in",
-    "members": "DEPRECATED alias of items on members list; removed in 0.13.0",
 }
-DEPRECATED = {"members": "0.13.0"}
+#: Legacy keys and the release that removed them (0.12.3 announced 0.13.0;
+#: 0.13.0 deferred it; 0.14.0 removed it: DEV-DEBT §106).
+REMOVED = {"members": "0.14.0"}
+#: What 0.12.3's Deprecations section said, kept as history.
+ANNOUNCED_IN_0123 = {"members": "0.13.0"}
 
 
 def _section(text: str, version: str) -> str:
@@ -43,14 +47,23 @@ def test_changelog_names_the_alias_removal():
     sec = _section(text, "0.12.3")
     m = re.search(r"^### Deprecations\n(.*?)(?=^### |\Z)", sec, re.M | re.S)
     assert m, "0.12.3 has no Deprecations heading"
-    for key, removal in DEPRECATED.items():
+    for key, removal in ANNOUNCED_IN_0123.items():
         assert f"`{key}`" in m.group(1) and removal in m.group(1), key
+
+
+def test_changelog_0140_says_the_alias_is_removed():
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    sec = _section(text, "0.14.0")
+    m = re.search(r"^### Removed\n(.*?)(?=^### |\Z)", sec, re.M | re.S)
+    assert m, "0.14.0 has no Removed heading"
+    for key in REMOVED:
+        assert f"`{key}`" in m.group(1), key
 
 
 def test_readme_names_the_alias_removal():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    for key, removal in DEPRECATED.items():
-        assert re.search(rf"`{key}`[^\n]*deprecated[^\n]*{re.escape(removal)}", text, re.I), key
+    for key, removal in REMOVED.items():
+        assert re.search(rf"`{key}`[^\n]*removed in {re.escape(removal)}", text, re.I), key
 
 
 def _listing_extra_keys() -> dict[str, set[str]]:
@@ -85,6 +98,6 @@ def test_every_listing_extra_is_known():
     assert found, "the scan found no listing extras at all"
     unknown = {f: keys - set(KNOWN_EXTRAS) for f, keys in found.items() if keys - set(KNOWN_EXTRAS)}
     assert not unknown, f"undocumented listing extras: {unknown}"
-    # the only legacy key today is the members alias
+    # 0.14.0: no legacy key is left in any listing
     seen = set().union(*found.values())
-    assert DEPRECATED.keys() <= seen
+    assert not (REMOVED.keys() & seen)
