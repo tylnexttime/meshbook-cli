@@ -365,17 +365,19 @@ def _credential_lines(c: Any, status: dict[str, Any]) -> tuple[list[str], list[s
                         "it: mesh login --agent")
         return lines, warn
     lane = status.get("agentLane")
+    fallback = ("bearer fallback stored" if status.get("bearerFallback")
+                else "no bearer fallback")
+    lines.append(f"  auth lane:     agent-JWT (self-minted, {fallback})")
     if lane == "ok":
-        fallback = ("bearer fallback stored" if status.get("bearerFallback")
-                    else "no bearer fallback")
-        lines.append(f"  auth lane:     agent-JWT (minted a token just now: ok; {fallback})")
+        lines.append("  agent lane: ok (minted a token just now)")
         if status.get("bearerFallback"):
             warn.append("A long-lived bearer is still stored as a fallback. The agent lane works, "
                         "so drop it:  mesh logout --bearer   then revoke it at "
                         "/v2/#/account/api-tokens")
     elif lane == "failed":
-        lines.append(f"  auth lane:     ! agent-JWT configured, but minting FAILED "
-                     f"({status.get('agentError')})")
+        lines.append(f"  agent lane: ! minting FAILED ({status.get('agentError')})"
+                     + (": calls use the stored bearer (bearer fallback)"
+                        if status.get("bearerFallback") else ""))
         if status.get("bearerFallback"):
             warn.append(f"Every call is running on the stored BEARER (bearer fallback): the agent "
                         f"key does not mint ({status.get('agentError')}). Do NOT revoke the "
@@ -385,7 +387,7 @@ def _credential_lines(c: Any, status: dict[str, Any]) -> tuple[list[str], list[s
             warn.append(f"The agent key does not mint ({status.get('agentError')}) and no bearer "
                         "is stored: this seat has no working credential.")
     else:
-        lines.append(f"  auth lane:     agent-JWT ({lane})")
+        lines.append(f"  agent lane: {lane}")
     return lines, warn
 
 

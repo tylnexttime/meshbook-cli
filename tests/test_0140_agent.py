@@ -58,8 +58,9 @@ def test_c08_doctor_reports_a_dead_key_masked_by_the_bearer(bench, api, run):
     assert rep["credentialUsed"] == "bearer_fallback"
     assert any("Do NOT revoke the bearer" in w for w in rep["warnings"])
     h = run("doctor")
-    assert "minting FAILED" in h.out and "bearer fallback" in h.out
-    assert "agent-JWT (self-minted" not in h.out
+    assert "agent lane: ! minting FAILED" in h.out and "(bearer fallback)" in h.out
+    assert "credential used: the stored BEARER" in h.out
+    assert "agent lane: ok" not in h.out
 
 
 def test_c08_doctor_reports_a_working_lane_and_suggests_dropping_the_bearer(bench, api, run):
@@ -72,6 +73,8 @@ def test_c08_doctor_reports_a_working_lane_and_suggests_dropping_the_bearer(benc
     assert (rep["agentLane"], rep["credentialUsed"]) == ("ok", "agent")
     assert any("mesh logout --bearer" in w for w in rep["warnings"])
     assert len(api.calls("POST", TOKEN_PATH)) == 1   # one mint proves it and serves /api/me
+    h = run("doctor")
+    assert "agent lane: ok (minted a token just now)" in h.out
 
 
 def test_c29_logout_bearer_drops_it_only_after_proving_the_lane(bench, api, run):
