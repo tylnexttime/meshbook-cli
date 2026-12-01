@@ -3,12 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']    # tag pushes (v0.12.0, ...) trigger the publish job below
+    tags: ['v*']    # tag pushes (v0.14.0, ...) trigger the publish job below
   pull_request:
     branches: [main]
 
-# meshbook-cli 0.13.0 depends on meshbook-sdk>=0.4.3,<0.5 from PyPI: the SDK
-# must be published before this workflow can install the CLI.
+# meshbook-cli 0.14.0 depends on meshbook-sdk>=0.4.4,<0.5 from PyPI: the SDK
+# must be published before the `test` and `lowest` jobs can install the CLI
+# (RELEASING.md). The `sdk-main` job tests against the SDK's main branch,
+# so an SDK change is tested here BEFORE it is published (critique C-31).
+
+# Least privilege for every job (critique C-30): only the publish job widens
+# it, and only by id-token for PyPI's trusted publishing.
+permissions:
+  contents: read
+
+# Actions are pinned to major tags. Pinning them to commit SHAs is the next
+# step of C-30 and needs each SHA looked up in the action's own repository
+# at release time (RELEASING.md, "CI pins"); a SHA that was not looked up is
+# never written in.
 
 jobs:
   test:
@@ -50,20 +62,111 @@ jobs:
       - name: Contract - every call the CLI suite made exists in the pinned OpenAPI
         run: python scripts/contract_check.py --spec tests/contract/openapi.json --calls build/contract-calls.json
 
+  # The lowest meshbook-sdk this release allows, exactly (critique C-31): a
+  # floor that only ever runs against the newest SDK is not a tested floor.
+  lowest:
+    name: lowest pins (meshbook-sdk==0.4.4) / Python 3.10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Install at the floor
+        run: |
+          python -m pip install --upgrade pip
+          pip install "meshbook-sdk[agent]==0.4.4" "cryptography==42.0.0"
+          pip install -e ".[dev]"
+          python -c "import meshbook; assert meshbook.VERSION == '0.4.4', meshbook.VERSION"
+      - name: Test
+        run: pytest -ra
+
+  # The SDK's main branch, unpublished (critique C-31), and the one-snapshot
+  # rule (critique C-09): the CLI's pinned OpenAPI must be byte-identical to
+  # the SDK's.
+  sdk-main:
+    name: meshbook-sdk main / Python 3.12
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: tylnexttime/meshbook-sdk
+          ref: main
+          path: meshbook-sdk-src
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the SDK checkout, then the CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./meshbook-sdk-src[agent]"
+          pip install -e ".[dev]"
+      - name: One snapshot for the SDK and the CLI
+        run: python scripts/contract_check.py --spec tests/contract/openapi.json --registry meshbook.endpoints --same-as meshbook-sdk-src/tests/contract/openapi.json
+      - name: Test
+        run: pytest -ra --ignore=meshbook-sdk-src
+
+  # Build ONCE; the publish job ships exactly these bytes (C-30).
+  build:
+    name: build + wheel smoke test
+    needs: [test, lowest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Build (sdist + wheel)
         run: |
-          pip install build
+          python -m pip install --upgrade pip build
           python -m build
+      - name: No developer paths in the sdist (critique C-20, C-31)
+        shell: bash
+        run: |
+          ! tar -xOzf dist/*.tar.gz --wildcards '*/tests/contract/openapi.source.json' | grep -Eq '[A-Za-z]:\\\\|/home/|/Users/'
+          ! tar -xOzf dist/*.tar.gz --wildcards '*/docs/*' | grep -Eq 'Z:\\\\|/mnt/nas'
+      # Install the WHEEL (not the checkout) into a clean venv and use it:
+      # what `pip install meshbook-cli` gives a bench (C-31).
+      - name: Wheel smoke test
+        shell: bash
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/smoke/bin/mesh --version
+          /tmp/smoke/bin/python - <<'PY'
+          import tomllib, pathlib, os
+          import mesh
+          from mesh import _version
+          want = tomllib.loads(pathlib.Path(os.environ["GITHUB_WORKSPACE"], "pyproject.toml").read_text())["project"]["version"]
+          assert mesh.__version__ == want, (mesh.__version__, want)
+          assert _version.VERSION_SOURCE == "metadata", _version.VERSION_SOURCE
+          print("smoke ok", mesh.__version__)
+          PY
+          # no config, no network: a local refusal, exit 2, as JSON
+          set +e
+          MESHBOOK_CONFIG_DIR=/tmp/empty-config /tmp/smoke/bin/mesh --json tasks list 2>/tmp/err.json
+          rc=$?
+          set -e
+          test "$rc" = 2
+          /tmp/smoke/bin/python -c "import json; assert json.load(open('/tmp/err.json'))['error']['code'] == 'not_authenticated'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
 
   publish:
     name: Publish to PyPI
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: build
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/meshbook-cli
     permissions:
+      contents: read
       id-token: write   # OIDC publishing - no PyPI token in repo secrets
     steps:
       - uses: actions/checkout@v5
@@ -79,9 +182,15 @@ jobs:
           VER="$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
           echo "tag=$TAG pyproject=$VER"
           test "$TAG" = "$VER"
-      - name: Build
+      # A release must not ship a contract snapshot older than 45 days
+      # (critique C-09): re-pin it from the deployed server first.
+      - name: Snapshot is fresh
         run: |
-          python -m pip install --upgrade pip build
-          python -m build
-      - name: Publish to PyPI
+          pip install -e .
+          python scripts/contract_check.py --spec tests/contract/openapi.json --registry meshbook.endpoints --max-age-days 45
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish the tested artefact to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
