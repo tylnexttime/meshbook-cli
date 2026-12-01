@@ -9,11 +9,11 @@ import argparse
 import datetime as _dt
 from typing import Any
 
-from meshbook import UNSET
-from meshbook.resources import EVENT_TYPES
+from meshbook import UNSET, MeshbookError
+from meshbook.resources import EVENT_TYPES, default_end, kept_end
 
 from . import _when
-from ._core import CliError, Ctx, need_uuid
+from ._core import CliError, Ctx, canon_type, need_uuid
 
 REPEATS = ("daily", "weekly", "fortnightly", "monthly", "yearly")
 
@@ -244,13 +244,39 @@ def cmd_events_show(ctx: Ctx) -> int:
     return 0
 
 
+def _calendar_zone(a: Any) -> str | None:
+    """The IANA zone calendar days are counted in: --tz, else this machine's
+    (``_when.iana_name``, Windows zones mapped). None when unknowable: the
+    SDK then keeps the start's own offset."""
+    return _when.iana_name(getattr(a, "tz", None))
+
+
+def _sdk_rule(fn: Any, *args: Any, **kw: Any) -> Any:
+    """Call one of meshbook-sdk's event rules; a zone the machine cannot load
+    (Windows without tzdata) is the CLI's usual --tz advice, exit 2."""
+    try:
+        return fn(*args, **kw)
+    except MeshbookError as e:
+        if e.code != "bad_argument":
+            raise
+        raise CliError("bad_argument", e.message,
+                       hint="On Windows the IANA database ships separately:  pip install tzdata",
+                       hint_code=e.hint) from None
+
+
 def _times(
     a: Any, tz: _dt.tzinfo | None, *, create: bool, all_day: bool | None = None
 ) -> tuple[Any, Any, str | None]:
     """--start/--end → (start, end, zone label). On create, --end defaults to
     an hour after --start (a day, for an all-day event). *all_day*: whether
     the result is all-day (default: --all-day); on update an event that is
-    already all-day takes a bare date without the flag."""
+    already all-day takes a bare date without the flag.
+
+    The default end is meshbook-sdk's ``default_end`` (critique C-14): an
+    hour of ELAPSED time, or midnight starting the next CALENDAR day in the
+    event's zone. 0.13.0 added 24 absolute hours to a fixed offset, so an
+    all-day event on the day Sydney's DST starts (4 Oct 2026) ended at 01:00
+    on the 5th."""
     all_day = bool(a.all_day) if all_day is None else all_day
     start: Any = UNSET
     end: Any = UNSET
@@ -265,7 +291,8 @@ def _times(
         end, _ = _when.parse_when(a.end, tz=tz, end_of_day=all_day, field="end")
         label = label or _when.zone_label(tz, end)
     if create and end is UNSET and start is not UNSET:
-        end = start + (_dt.timedelta(days=1) if all_day else _dt.timedelta(hours=1))
+        end = _sdk_rule(default_end, start, all_day=all_day,
+                        tz=_calendar_zone(a) if all_day else None)
     return start, end, label
 
 
@@ -274,42 +301,34 @@ def _times(
 POINT_TYPES = ("Deadline", "Milestone")
 
 
-def _local_date(when: _dt.datetime, tz: _dt.tzinfo | None) -> _dt.date:
-    return (when.astimezone(tz) if tz is not None else when.astimezone()).date()
-
-
 def _kept_end(
-    ev: dict[str, Any], start: _dt.datetime, tz: _dt.tzinfo | None, *,
+    ev: dict[str, Any], start: _dt.datetime, a: Any, *,
     all_day: bool, event_type: str | None,
 ) -> tuple[_dt.datetime, str]:
     """The end for ``update --start`` without ``--end`` (Alder #2): the
     event's own length, moved with the start. → (end, what was kept).
 
-    * timed → timed: the same absolute duration (a 90-minute meeting stays
-      90 minutes across a DST change); a zero-length row (0.12.0 made those)
-      gets the default hour, unless it is a Deadline/Milestone point;
-    * all-day: the same number of DAYS, ending at local midnight (counting
-      hours would end a 2-day event at 01:00 across the DST end);
-    * a change between timed and all-day: create's default (1 hour / 1 day).
+    meshbook-sdk's ``kept_end`` decides (critique C-14: one rule for every
+    client): the same ELAPSED duration for a timed event, the same number of
+    CALENDAR days in the event's zone for an all-day one, create's default
+    across a timed/all-day change, and a zero-length Deadline/Milestone
+    stays a point. This only words it.
     """
-    old_start = _when.as_aware(ev.get("startAt"))
-    old_end = _when.as_aware(ev.get("endAt"))
-    was_all_day = bool(ev.get("isAllDay"))
-    if all_day:
-        days = 1
-        if was_all_day and old_start and old_end:
-            days = max(1, (_local_date(old_end, tz) - _local_date(old_start, tz)).days)
-        day = _local_date(start, tz) + _dt.timedelta(days=days)
-        return _when.midnight(day, tz), f"{days} day{'s' if days != 1 else ''}"
-    if was_all_day or old_start is None or old_end is None:
-        return start + _dt.timedelta(hours=1), "1:00, the default"
-    duration = old_end - old_start
-    if duration <= _dt.timedelta(0):
-        if (event_type or ev.get("eventType")) in POINT_TYPES:
-            return start, "a point in time"
-        return start + _dt.timedelta(hours=1), "1:00, the default (it was zero-length)"
-    mins = int(duration.total_seconds()) // 60
-    return start + duration, f"{mins // 60}:{mins % 60:02d}"
+    kept = _sdk_rule(kept_end, ev, start, all_day=all_day, tz=_calendar_zone(a),
+                     event_type=event_type)
+    if kept.kind == "days":
+        days = kept.days or 1
+        return kept.end, f"{days} day{'s' if days != 1 else ''}"
+    if kept.kind == "point":
+        return kept.end, "a point in time"
+    if kept.kind == "default":
+        old_start = _when.as_aware(ev.get("startAt"))
+        old_end = _when.as_aware(ev.get("endAt"))
+        zero = (not ev.get("isAllDay") and not all_day and old_start is not None
+                and old_end is not None and old_end <= old_start)
+        return kept.end, "1:00, the default" + (" (it was zero-length)" if zero else "")
+    mins = int((kept.duration or _dt.timedelta(0)).total_seconds()) // 60
+    return kept.end, f"{mins // 60}:{mins % 60:02d}"
 
 
 def _clear(v: str | None) -> Any:
@@ -361,7 +380,7 @@ def cmd_events_update(ctx: Ctx) -> int:
     start, end, label = _times(a, tz, create=False, all_day=all_day)
     kept = None
     if current is not None:
-        end, kept = _kept_end(current, start, tz, all_day=all_day, event_type=a.type)
+        end, kept = _kept_end(current, start, a, all_day=all_day, event_type=a.type)
     linked: tuple[Any, Any] = (UNSET, UNSET)
     if a.link and a.unlink:
         raise CliError("bad_argument", "Pass --link or --unlink, not both.")
@@ -439,9 +458,8 @@ def _event_fields(s: Any, *, update: bool) -> None:
     s.add_argument("--tz", help="IANA zone for times without an offset (default: this machine's)")
 
 
-def _event_type(value: str) -> str:
-    canon = {t.lower(): t for t in EVENT_TYPES}.get(value.strip().lower())
-    return canon or value
+#: --type matched the SDK's way (critique C-05): any case, spaces ignored.
+_event_type = canon_type("event_type", "--type")
 
 
 def register(sub: Any, add: Any) -> None:

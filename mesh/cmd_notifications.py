@@ -66,7 +66,7 @@ def cmd_notifications(ctx: Ctx) -> int:
         return (f"  {marker} [{ts(n.get('createdAt'))}]{ident} {n.get('kind')}"
                 + (f" - {summary}" if summary else ""))
 
-    return ctx.listing(rows, row, header=header, empty="  (no notifications)")
+    return ctx.listing(rows, row, header=header, empty="  (no notifications)", utc_note=True)
 
 
 # ─── shared output for the write verbs ──────────────────────────────────
@@ -276,6 +276,8 @@ def cmd_mark_all_read(ctx: Ctx) -> int:
         print(f"  would mark    {row.get('id')}  {row.get('kind') or '-'}"
               f"  {chr(34) + title + chr(34) if title else '-'}  [{ts(row.get('createdAt'))}]"
               + ("  cross-mesh" if row.get("isCrossMesh") else ""))
+    if n:
+        print("  (times are UTC)")
     by_kind = out.get("by_kind") or {}
     if by_kind:
         print("  by kind: " + ", ".join(f"{k} {v}" for k, v in sorted(by_kind.items())))

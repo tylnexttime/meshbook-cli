@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from meshbook import MeshbookError, times
+
 from ._core import CliError
 
 _FORMS = "YYYY-MM-DD, 'YYYY-MM-DD HH:MM', or ISO 8601 with an offset (2026-10-20T09:00+11:00)"
@@ -74,10 +76,17 @@ def parse_when(
     norm = raw
     if "T" not in norm and " " in norm:
         norm = norm.replace(" ", "T", 1)
-    if norm.endswith(("Z", "z")):
-        norm = norm[:-1] + "+00:00"
+    # meshbook-sdk's parser first: it reads Z, +HH:MM, +HHMM and +HH on every
+    # Python, 3.10 included, whose fromisoformat refuses the compact forms
+    # (critique C-34: a 3.10 agent passing +1100 was told it was not a time).
     try:
-        dt = _dt.datetime.fromisoformat(norm)
+        return times.parse_datetime(norm, field), False
+    except MeshbookError as e:
+        if e.code != "naive_datetime":
+            raise CliError("bad_argument",
+                           f"--{field} {text!r} is not a time. Use {_FORMS}.") from None
+    try:
+        dt = _dt.datetime.fromisoformat(norm)   # no offset: this machine's clock (or --tz)
     except ValueError:
         raise CliError("bad_argument", f"--{field} {text!r} is not a time. Use {_FORMS}.") from None
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:

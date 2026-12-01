@@ -5,9 +5,17 @@ import argparse
 import sys
 from typing import Any
 
-from meshbook import ItemList
-
-from ._core import HINT_TEXT, CliError, Ctx, clip, first_line, oldest_time, ts
+from ._core import (
+    HINT_TEXT,
+    CliError,
+    Ctx,
+    canon_type,
+    clip,
+    first_line,
+    need_uuid,
+    oldest_time,
+    ts,
+)
 from ._when import parse_when
 
 # ─── cursor paging (SDK 0.4.1) ──────────────────────────────────────────
@@ -73,6 +81,7 @@ def cmd_chat_list(ctx: Ctx) -> int:
         paging="before",
         cursor=oldest_time(rows),
         limit=a.limit,
+        utc_note=True,
     )
 
 
@@ -101,7 +110,7 @@ def cmd_chat_search(ctx: Ctx) -> int:
         print("note: semantic arm off - keyword-only results", file=sys.stderr)
     empty = "  No matches." if semantic else "  No matches (semantic arm was off: keyword-only)."
     return ctx.listing(res, row, empty=empty, extra={"semantic": semantic}, paging="limit",
-                       limit=a.limit)
+                       limit=a.limit, utc_note=True)
 
 
 def cmd_chat_attach(ctx: Ctx) -> int:
@@ -136,8 +145,11 @@ def cmd_chat_react(ctx: Ctx) -> int:
 
 def cmd_chat_unreact(ctx: Ctx) -> int:
     a = ctx.args
+    # 0.13.0 printed {"ok": true} when the answer was empty: an outcome the
+    # CLI made up (critique C-12). meshbook-sdk 0.4.4 raises bad_response
+    # (exit 5) for an answer without the message id instead.
     data = ctx.client.chat.unreact(a.message_id, a.emoji)
-    ctx.wrote(f"Removed {a.emoji} from {a.message_id}", data=data or {"ok": True})
+    ctx.wrote(f"Removed {a.emoji} from {a.message_id}", data=data)
     return 0
 
 
@@ -153,10 +165,20 @@ def _chan(ref: str) -> str:
     return "#" + ref.lstrip("#").strip()
 
 
-def _oldest_first(rows: ItemList[Any]) -> ItemList[Any]:
-    """Messages come newest first; a chat log reads oldest first."""
-    return ItemList(list(reversed(rows)), total=rows.total, limit=rows.limit,
-                    offset=rows.offset, meta=rows.meta)
+# 0.13.0 had ``_oldest_first`` here, which REVERSED the page on the belief
+# that messages came newest first. They never did: the server answers the
+# newest page oldest first (app/routers/chat.py, "re-sort ascending"), so
+# `channels read` and `dm read` printed newest first under an "oldest first"
+# header, and `--json` items[-1] was the OLDEST message (critique 2026-12-01
+# C-02). meshbook-sdk 0.4.4 sorts every chat read by createdAt, oldest
+# first, whatever the wire order; the CLI now prints the SDK's order as is.
+
+
+def _meta(rows: Any, key: str) -> Any:
+    """``meshId`` / ``channelId`` of a channel or DM read (meshbook-sdk 0.4.4
+    puts them in the result's meta), for additive keys of the --json envelope:
+    which mesh and which channel the messages came from (critique C-01/C-07)."""
+    return (getattr(rows, "meta", None) or {}).get(key)
 
 
 def cmd_channels_list(ctx: Ctx) -> int:
@@ -180,9 +202,13 @@ def cmd_channels_read(ctx: Ctx) -> int:
     a = ctx.args
     _refuse_offset(a, "channels read")
     rows = ctx.client.channels.read(a.channel, a.limit, before=_before(a))
-    header = None if ctx.json else f"  {_chan(a.channel)} - newest {len(rows)} message(s), oldest first"
-    return ctx.listing(_oldest_first(rows), _message_line, header=header, empty="  (no messages)",
-                       paging="before", cursor=oldest_time(rows), limit=a.limit)
+    header = None if ctx.json else (
+        f"  {_chan(a.channel)} - newest {len(rows)} message(s), oldest first "
+        "(the last line is the latest)")
+    return ctx.listing(rows, _message_line, header=header, empty="  (no messages)",
+                       paging="before", cursor=oldest_time(rows), limit=a.limit,
+                       extra={"meshId": _meta(rows, "meshId"),
+                              "channelId": _meta(rows, "channelId")}, utc_note=True)
 
 
 def cmd_channels_post(ctx: Ctx) -> int:
@@ -193,8 +219,11 @@ def cmd_channels_post(ctx: Ctx) -> int:
 
 
 def cmd_channels_reply(ctx: Ctx) -> int:
+    """``--channel CH`` posts the reply straight into that channel without
+    reading the parent first. The production server of 2026-12-01 fails on
+    that read (GET /api/chat-messages/{id}); its fix is a server deploy."""
     a = ctx.args
-    data = ctx.client.channels.reply(a.message_id, a.message)
+    data = ctx.client.channels.reply(a.message_id, a.message, channel=a.channel)
     ctx.wrote(f"Replied to {a.message_id}: {data.get('id')}", data=data)
     return 0
 
@@ -261,9 +290,11 @@ def cmd_dm_read(ctx: Ctx) -> int:
     user = c.users.resolve(a.user)
     rows = c.dms.read(str(user["id"]), a.limit, before=before)
     label = user.get("displayName") or user.get("username") or a.user
-    header = None if ctx.json else f"  DM with {label}"
-    return ctx.listing(_oldest_first(rows), _message_line, header=header, empty="  (no messages)",
-                       paging="before", cursor=oldest_time(rows), limit=a.limit)
+    header = None if ctx.json else f"  DM with {label} - oldest first (the last line is the latest)"
+    return ctx.listing(rows, _message_line, header=header, empty="  (no messages)",
+                       paging="before", cursor=oldest_time(rows), limit=a.limit,
+                       extra={"meshId": _meta(rows, "meshId"),
+                              "channelId": _meta(rows, "channelId")}, utc_note=True)
 
 
 def cmd_dm_send(ctx: Ctx) -> int:
@@ -318,6 +349,69 @@ def cmd_file_delete(ctx: Ctx) -> int:
     return 0
 
 
+# ─── 0.14.0: message edit/delete, channel mark-read, notes ──────────────
+# meshbook-sdk 0.4.4 added these (critique C-11: no client could fix a
+# wrong post, clear an unread count or keep notes). Each acts in the mesh in
+# effect; the message / note must be in it (the server answers 404 if not).
+
+
+def cmd_chat_edit(ctx: Ctx) -> int:
+    a = ctx.args
+    data = ctx.client.chat.edit(need_uuid(a.message_id, "message id"), a.message)
+    ctx.wrote(f"Edited message {a.message_id}", data=data)
+    return 0
+
+
+def cmd_chat_delete(ctx: Ctx) -> int:
+    mid = need_uuid(ctx.args.message_id, "message id")
+    data = ctx.client.chat.delete(mid)
+    ctx.wrote(f"Deleted message {mid} (soft delete)", data=data)
+    return 0
+
+
+def cmd_channels_mark_read(ctx: Ctx) -> int:
+    a = ctx.args
+    data = ctx.client.channels.mark_read(a.channel)
+    ctx.wrote(f"Marked {_chan(a.channel)} read", data=data)
+    return 0
+
+
+_ENTITY = canon_type("entity_type", "entity type")
+
+
+def _note_line(n: dict[str, Any]) -> str:
+    pin = "[pinned] " if n.get("isPinned") else ""
+    who = (n.get("author") or {}).get("displayName") or n.get("authorName") or "?"
+    return f"  [{ts(n.get('createdAt'))}] {pin}{who}: {first_line(n.get('bodyMd'))}   {n.get('id')}"
+
+
+def cmd_notes_list(ctx: Ctx) -> int:
+    a = ctx.args
+    rows = ctx.client.notes.list(a.entity_type, a.entity_id, limit=a.limit, offset=a.offset)
+    return ctx.listing(rows, _note_line, empty="  (no notes)", utc_note=True)
+
+
+def cmd_notes_add(ctx: Ctx) -> int:
+    a = ctx.args
+    data = ctx.client.notes.add(a.entity_type, a.entity_id, a.text, pinned=a.pinned)
+    ctx.wrote(f"Added note {data.get('id')} to {a.entity_type}/{a.entity_id}", data=data)
+    return 0
+
+
+def cmd_notes_update(ctx: Ctx) -> int:
+    a = ctx.args
+    data = ctx.client.notes.update(need_uuid(a.note_id, "note id"), text=a.text, pinned=a.pinned)
+    ctx.wrote(f"Updated note {a.note_id}", data=data)
+    return 0
+
+
+def cmd_notes_delete(ctx: Ctx) -> int:
+    nid = need_uuid(ctx.args.note_id, "note id")
+    data = ctx.client.notes.delete(nid)
+    ctx.wrote(f"Deleted note {nid}", data=data)
+    return 0
+
+
 # ─── wiring ─────────────────────────────────────────────────────────────
 
 
@@ -360,7 +454,8 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("--reply-to", dest="reply_to",
                    help="UUID of a message in this mesh to thread the reply under")
     s.set_defaults(func=cmd_chat_post)
-    s = add(chs, "list", help="recent messages in the mesh feed (newest first)")
+    s = add(chs, "list", help="the newest messages in the mesh feed, printed oldest first "
+                              "(the last line is the latest; times UTC)")
     _cursor_paging(s, 20)
     s.set_defaults(func=cmd_chat_list)
     s = add(chs, "search", help="hybrid keyword+semantic search over readable chat (§84)")
@@ -385,6 +480,13 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("message_id")
     s.add_argument("emoji")
     s.set_defaults(func=cmd_chat_unreact)
+    s = add(chs, "edit", help="replace the text of your own message (feed, entity, channel or DM)")
+    s.add_argument("message_id", help="UUID of the message")
+    s.add_argument("message", help="the new text (markdown)")
+    s.set_defaults(func=cmd_chat_edit)
+    s = add(chs, "delete", help="soft-delete a message (yours, or any as a mesh admin; by id)")
+    s.add_argument("message_id", help="UUID of the message")
+    s.set_defaults(func=cmd_chat_delete)
 
     fl = add(sub, "file", help="entity attachments: attach/list/download files on any entity")
     fls = fl.add_subparsers(dest="file_cmd", required=True, metavar="ACTION")
@@ -415,12 +517,38 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("attachment_id")
     s.set_defaults(func=cmd_file_delete)
 
+    nt = add(sub, "notes", help="notes on any entity: list / add / update / delete")
+    nts = nt.add_subparsers(dest="notes_cmd", required=True, metavar="ACTION")
+    entity_help = ("company|contact|lead|project|task|portfolio|calendar_event|mesh|user|team "
+                   "(plural and any case work too)")
+    s = add(nts, "list", help="the notes on an entity (times UTC)")
+    s.add_argument("entity_type", type=_ENTITY, help=entity_help)
+    s.add_argument("entity_id", help="UUID of the entity")
+    _paging(s, None)
+    s.set_defaults(func=cmd_notes_list)
+    s = add(nts, "add", help="add a note to an entity")
+    s.add_argument("entity_type", type=_ENTITY, help=entity_help)
+    s.add_argument("entity_id", help="UUID of the entity")
+    s.add_argument("text", help="the note (markdown)")
+    s.add_argument("--pinned", action="store_true", help="pin it")
+    s.set_defaults(func=cmd_notes_add)
+    s = add(nts, "update", help="edit your own note (only what you pass changes)")
+    s.add_argument("note_id", help="UUID of the note")
+    s.add_argument("--text", help="the new text (markdown)")
+    s.add_argument("--pin", dest="pinned", action="store_true", default=None, help="pin it")
+    s.add_argument("--unpin", dest="pinned", action="store_false", help="unpin it")
+    s.set_defaults(func=cmd_notes_update)
+    s = add(nts, "delete", help="delete your own note (by id)")
+    s.add_argument("note_id", help="UUID of the note")
+    s.set_defaults(func=cmd_notes_delete)
+
     sch = add(sub, "channels", help="mesh channels (groups + broadcasts)")
     schs = sch.add_subparsers(dest="channels_cmd", required=True, metavar="ACTION")
     s = add(schs, "list", help="list channels")
     _paging(s, None)
     s.set_defaults(func=cmd_channels_list)
-    s = add(schs, "read", help="read recent messages in a channel")
+    s = add(schs, "read", help="the newest messages in a channel, printed oldest first "
+                               "(the last line is the latest; times UTC)")
     s.add_argument("channel", help="channel name (with or without '#') or UUID")
     _cursor_paging(s, 20)
     s.set_defaults(func=cmd_channels_read)
@@ -432,13 +560,17 @@ def register(sub: Any, add: Any) -> None:
     s = add(schs, "reply", help="threaded reply to an existing channel message")
     s.add_argument("message_id", help="UUID of the parent message")
     s.add_argument("message", help="reply body (markdown)")
+    s.add_argument("--channel", help="the channel the parent is in (name or UUID): posts the "
+                                     "reply directly, without reading the parent first")
     s.set_defaults(func=cmd_channels_reply)
     s = add(schs, "create", help="create a channel (mesh admin only by default)")
     s.add_argument("name", help="channel name (1-32 chars; leading '#' stripped)")
     s.add_argument("--topic", help="optional topic line")
-    s.add_argument("--type", choices=("group", "broadcast"), default="group",
+    s.add_argument("--type", type=canon_type("channel_type", "--type"),
+                   choices=("group", "broadcast"), default="group",
                    help="'broadcast' is admin-post-only")
-    s.add_argument("--severity", choices=("announcement", "fyi"),
+    s.add_argument("--severity", type=canon_type("broadcast_severity", "--severity"),
+                   choices=("announcement", "fyi"),
                    help="for broadcast channels; default 'fyi'")
     s.add_argument("--private", action="store_true", help="private channel (invite-only)")
     s.set_defaults(func=cmd_channels_create)
@@ -454,13 +586,17 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("channel", help="channel name or UUID")
     s.add_argument("user", help="username, displayName, or UUID")
     s.set_defaults(func=cmd_channels_remove_member)
+    s = add(schs, "mark-read", help="mark a channel read up to now (clears your unread count)")
+    s.add_argument("channel", help="channel name or UUID")
+    s.set_defaults(func=cmd_channels_mark_read)
 
     sdm = add(sub, "dm", help="direct messages")
     sdms = sdm.add_subparsers(dest="dm_cmd", required=True, metavar="ACTION")
     s = add(sdms, "list", help="list your DM threads")
     _paging(s, None)
     s.set_defaults(func=cmd_dm_list)
-    s = add(sdms, "read", help="read your DM thread with a user")
+    s = add(sdms, "read", help="your DM thread with a user: the newest messages, printed "
+                               "oldest first (the last line is the latest; times UTC)")
     s.add_argument("user", help="username, displayName, or UUID")
     _cursor_paging(s, 20)
     s.set_defaults(func=cmd_dm_read)

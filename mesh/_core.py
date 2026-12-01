@@ -3,7 +3,7 @@ errors and stdio.
 
 Since 0.12.0 the CLI owns no HTTP, no config file handling, no envelope
 parsing, no error mapping, no agent lane and no name resolution: all of that
-is meshbook-sdk (>=0.4.3). What is left here is what only a command-line tool
+is meshbook-sdk (>=0.4.4,<0.5). What is left here is what only a command-line tool
 needs: turning results into lines (or JSON), turning errors into exit codes,
 and making sure printing can never crash.
 """
@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import codecs
 import json
+import logging
+import os
 import sys
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from meshbook import Client, ItemList, MeshbookError
+from meshbook import NOTHING_SENT_CODES, Client, ItemList, MeshbookError, times
 
 from ._version import VERSION
 
@@ -57,6 +60,136 @@ def configure_stdio() -> None:
             pass
 
 
+#: Characters kept although their category is Cc/Cf: newline and tab (the
+#: CLI's own layout), and the zero-width (non-)joiners inside emoji and
+#: Indic text, which cannot move the cursor or reorder a line.
+_KEEP = frozenset("\n\t‌‍")
+_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def safe_text(text: str) -> str:
+    """*text* with every terminal control character made visible (critique C-24).
+
+    Message bodies, names and titles come from other members. Printed raw,
+    an ESC sequence can move the cursor and rewrite the line above (a forged
+    "[time] chris: approved"), OSC 52 can write the clipboard, a carriage
+    return can overwrite a line, and a bidi override can reorder what is
+    shown. Every Cc/Cf/Zl/Zp character except newline, tab and the
+    zero-width joiners is replaced by its escape (``\\x1b``, ``\\u202e``),
+    so it is visible and inert. Used for human output only: ``--json`` is
+    raw, and ``json.dumps`` already escapes control characters.
+    """
+    if text.replace("\n", "").replace("\t", "").isprintable():
+        return text
+    out: list[str] = []
+    for ch in text:
+        if ch not in _KEEP and unicodedata.category(ch) in _UNSAFE_CATEGORIES:
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+class _SafeStream:
+    """A text stream that passes everything through :func:`safe_text`.
+
+    Installed over stdout and stderr for human output (``main()`` restores
+    the originals), so every ``print`` of server-supplied text is covered,
+    not only the listings someone remembered to wrap."""
+
+    def __init__(self, stream: Any):
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        self._stream.write(safe_text(text))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def install_safe_output() -> Callable[[], None]:
+    """Wrap stdout/stderr in :class:`_SafeStream`; returns the undo."""
+    saved = (sys.stdout, sys.stderr)
+    if sys.stdout is not None:
+        sys.stdout = _SafeStream(sys.stdout)  # type: ignore[assignment]
+    if sys.stderr is not None:
+        sys.stderr = _SafeStream(sys.stderr)  # type: ignore[assignment]
+
+    def undo() -> None:
+        sys.stdout, sys.stderr = saved
+
+    return undo
+
+
+# ─── diagnostics (critique C-21, C-39) ──────────────────────────────────
+
+#: The loggers the CLI shows: meshbook-sdk's (one DEBUG line per request,
+#: INFO per retry sleep, WARNING when the agent lane falls back to the
+#: bearer) and the CLI's own.
+LOGGERS = ("meshbook", "mesh")
+
+
+class _LogFormatter(logging.Formatter):
+    """``meshbook: warning: ...`` for people; one JSON object per line under
+    ``--json`` (``{"log": {"level", "logger", "message"}}``), so a script
+    reading stderr never meets an unstructured line. The SDK never puts a
+    token, header value, query value or body in a log record."""
+
+    def __init__(self, as_json: bool):
+        super().__init__()
+        self.as_json = as_json
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = record.getMessage()
+        if self.as_json:
+            return json.dumps({"log": {"level": record.levelname.lower(),
+                                       "logger": record.name, "message": message}})
+        return f"meshbook: {record.levelname.lower()}: {message}"
+
+
+def _not_reported_twice(record: logging.LogRecord) -> bool:
+    """Drop the SDK's "config ignored" WARNING without --verbose: every verb
+    already reports an unreadable config in the CLI's own words (with the
+    flag to fix it), and the SDK's line names a Python function. Matched on
+    the record's format string, never on the formatted message (no SDK
+    release has changed it; a stable event name would be better)."""
+    return not str(record.msg).startswith("meshbook config ignored")
+
+
+def verbose_requested(argv: Iterable[str]) -> bool:
+    """``--verbose`` anywhere on the line, or ``MESH_DEBUG`` set to anything but 0/empty."""
+    flag = os.environ.get("MESH_DEBUG", "").strip().lower()
+    return "--verbose" in list(argv) or flag not in ("", "0", "false", "no")
+
+
+def install_log_handler(*, as_json: bool, verbose: bool) -> Callable[[], None]:
+    """Show the SDK's log lines on stderr: WARNING and up by default (the
+    bearer fallback must be visible), everything with ``--verbose`` /
+    ``MESH_DEBUG=1``. Returns the undo (tests call ``main()`` many times)."""
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_LogFormatter(as_json))
+    if not verbose:
+        handler.addFilter(_not_reported_twice)
+    level = logging.DEBUG if verbose else logging.WARNING
+    saved: list[tuple[logging.Logger, int, bool]] = []
+    for name in LOGGERS:
+        logger = logging.getLogger(name)
+        saved.append((logger, logger.level, logger.propagate))
+        logger.addHandler(handler)
+        logger.setLevel(level)
+        logger.propagate = False  # never also through a root handler (doubled lines)
+
+    def undo() -> None:
+        for logger, lvl, prop in saved:
+            logger.removeHandler(handler)
+            logger.setLevel(lvl)
+            logger.propagate = prop
+
+    return undo
+
+
 # ─── errors ─────────────────────────────────────────────────────────────
 
 
@@ -87,13 +220,35 @@ class CliError(Exception):
         self.status = 0
 
 
-#: Exit codes. 1 = the server (or the network) said no; 2 = nothing was
-#: sent because something local is missing or wrong (not signed in, no mesh,
-#: bad arguments); 3 = an optional dependency is not installed; 4 (0.13.0,
-#: the notification write verbs) = the server was asked, but not every id is
-#: confirmed in the requested state (critique C-06: 2 already means "nothing
-#: was sent", so a partial or unconfirmed write must not reuse it).
+#: Exit codes (README "Exit codes"; critique 2026-12-01 C-17):
+#:
+#: * 0 ok;
+#: * 1 the server (or the network) said no, and nothing suggests a write
+#:   landed;
+#: * 2 nothing was written: refused before any write reached the server
+#:   (not signed in, no mesh, a bad argument, a name that does not resolve,
+#:   a channel in another mesh). Every code in meshbook-sdk's
+#:   NOTHING_SENT_CODES maps here; 0.13.0 sent several of them (an unknown
+#:   --mesh NAME, an ambiguous member) to 1, where they read as an outage;
+#: * 3 an optional dependency is not installed;
+#: * 4 partly done: the server was asked, and not everything is confirmed
+#:   (the notification write verbs' unconfirmed ids since 0.13.0; since
+#:   0.14.0 also ``partial_write``, a create/update whose tags did not all
+#:   attach: the row exists, its id is printed);
+#: * 5 (0.14.0) outcome unknown: a write may have reached the server (the
+#:   SDK's hint ``check_before_retry``: a timeout after sending, an answer
+#:   without the written row's id). Check before running it again; a job
+#:   that retries on 1 must NOT retry on 5;
+#: * 70 (0.14.0) an unexpected error inside the CLI (``internal_error``; the
+#:   envelope is printed, the traceback only with --verbose);
+#: * 130 interrupted (Ctrl-C); 141 (0.14.0) the reader of stdout went away
+#:   (``mesh chat list | head -3``): no traceback, nothing on stderr.
 EXIT_NOT_ALL_CONFIRMED = 4
+EXIT_PARTIAL = 4
+EXIT_OUTCOME_UNKNOWN = 5
+EXIT_INTERNAL = 70
+EXIT_INTERRUPTED = 130
+EXIT_BROKEN_PIPE = 141
 
 EXIT_CODES = {
     "not_authenticated": 2,
@@ -120,6 +275,10 @@ EXIT_CODES = {
     # not confirmed (unconfirmed, maybe_applied, not_found, not_in_mesh,
     # error, not_attempted). Raised by the CLI itself, never by the SDK.
     "not_all_confirmed": EXIT_NOT_ALL_CONFIRMED,
+    # 0.14.0 (SDK 0.4.4, critique C-15): the row was written, a tag was not.
+    "partial_write": EXIT_PARTIAL,
+    # NOT "internal_error": that is also the SERVER's code for its own 500
+    # (exit 1). The CLI's last-resort CliError carries exit 70 itself.
 }
 
 HINTS = {
@@ -210,8 +369,9 @@ def with_member_suggestions(err: MeshbookError, client: Client) -> MeshbookError
     near = close_members(target, users)
     if not near:
         return err
-    out = CliError(err.code, f"{err.message} Did you mean {' or '.join(near)}?", exit_code=1,
-                   hint=HINTS["user_not_found"], hint_code=err.hint)
+    out = CliError(err.code, f"{err.message} Did you mean {' or '.join(near)}?",
+                   exit_code=exit_code_for(err), hint=HINTS["user_not_found"],
+                   hint_code=err.hint)
     out.status = err.status
     return out
 
@@ -267,7 +427,42 @@ HINT_TEXT = {
         f"This server does not have that route: it is older than meshbook-cli {VERSION} "
         "(event edits and project members need the 2026-10-19 server)."
     ),
+    # SDK 0.4.4 (critique C-06): a 5xx on a --before page. The production
+    # server of 2026-12-01 fails on every older page; its fix is a server
+    # deploy, after which a bad cursor is 422 invalid_before instead.
+    "before_cursor_failed": (
+        "The newest page (the same command without --before) works. Older pages need a "
+        "server fix that is on its way; retrying with another --before value will not help."
+    ),
+    # SDK 0.4.4 (critique C-15): the row exists; a follow-up step failed.
+    "repair_partial_write": (
+        "Do NOT run the create again (that makes a second one). Attach the missing tags to "
+        "the id above:  mesh tasks update ID --tags NAME  /  mesh contacts update ID --tags NAME"
+    ),
+    # A server with the 2026-12-01 packet: a token scoped to other meshes.
+    "choose_permitted_mesh": HINTS["token_out_of_scope"],
 }
+
+#: The --mesh words for the SDK's mesh sources (``mesh_info()``,
+#: ``mesh_mismatch`` details).
+_SOURCE_WORDS = {"argument": "--mesh", "call": "--mesh", "env": "MESHBOOK_MESH",
+                 "config": "the saved mesh (mesh meshes use)"}
+
+
+def _mismatch_message(err: MeshbookError) -> str:
+    d = err.details or {}
+    source = _SOURCE_WORDS.get(str(d.get("meshSource") or ""), str(d.get("meshSource") or "?"))
+    return (f"Channel {d.get('channelId') or '?'} is in mesh {d.get('channelMeshId') or '?'}, "
+            f"but this command acts in mesh {d.get('meshId') or '?'} (from {source}). "
+            "Nothing was sent.")
+
+
+def _mismatch_hint(err: MeshbookError) -> str:
+    d = err.details or {}
+    other = d.get("channelMeshId")
+    flag = f"--mesh {other}" if other else "--mesh <the channel's mesh>"
+    return (f"To act in the channel's own mesh on purpose, add  {flag}. Otherwise use a "
+            "channel of this mesh, by #name (`mesh channels list` shows them).")
 
 
 def cli_message(err: MeshbookError | CliError) -> str:
@@ -293,6 +488,11 @@ def cli_message(err: MeshbookError | CliError) -> str:
                 "command undoes it. Nothing was sent.")
     if hint == "use_before_cursor":
         return "--offset is not supported here: the server ignores it."
+    if hint == "before_cursor_failed":
+        return (f"The server failed (HTTP {err.status or '?'}, {err.code}) reading messages "
+                "older than --before: a known server defect (meshbook critique C-06).")
+    if err.code == "mesh_mismatch" and (err.details or {}).get("channelMeshId"):
+        return _mismatch_message(err)
     return err.message
 
 
@@ -301,6 +501,8 @@ def hint_for(err: MeshbookError | CliError) -> str | None:
     if isinstance(err, CliError):
         return err.hint
     sdk_hint = getattr(err, "hint", None)
+    if sdk_hint == "match_mesh":
+        return _mismatch_hint(err)
     if sdk_hint in HINT_TEXT:
         return HINT_TEXT[sdk_hint]
     # SDK 0.4.2 gives every 401 (FastAPI's bare one included) reauthenticate,
@@ -310,9 +512,21 @@ def hint_for(err: MeshbookError | CliError) -> str | None:
 
 
 def exit_code_for(err: MeshbookError | CliError) -> int:
+    """The exit code for an error (see the table above :data:`EXIT_CODES`).
+
+    Order: a write whose outcome is unknown (hint ``check_before_retry``)
+    is 5 whatever its code; then the CLI's explicit table; then every
+    meshbook-sdk code that is only raised before a write reached the server
+    (``NOTHING_SENT_CODES``) is 2; anything else is 1."""
     if isinstance(err, CliError):
         return err.exit_code
-    return EXIT_CODES.get(err.code, 1)
+    if getattr(err, "hint", None) == "check_before_retry":
+        return EXIT_OUTCOME_UNKNOWN
+    if err.code in EXIT_CODES:
+        return EXIT_CODES[err.code]
+    if err.code in NOTHING_SENT_CODES:
+        return 2
+    return 1
 
 
 def report_error(err: MeshbookError | CliError, *, as_json: bool) -> int:
@@ -347,8 +561,12 @@ def report_error(err: MeshbookError | CliError, *, as_json: bool) -> int:
 
 _SOURCE_LABEL = {
     "argument": "--mesh",
+    "call": "--mesh",
     "env": "MESHBOOK_MESH",
     "config": "config",
+    # 0.14.0: the mesh of the item the write addressed (a channel by id with
+    # no mesh in effect lands in its own mesh, critique C-01).
+    "item": "the channel's own mesh",
 }
 
 
@@ -389,36 +607,71 @@ class Ctx:
         for line in lines:
             print(line)
 
-    def wrote(self, *lines: str, data: Any = None) -> None:
-        """Report a write: JSON (the server's object) or the lines plus the mesh it went to."""
+    def wrote(self, *lines: str, data: Any = None, warnings: list[str] | None = None) -> None:
+        """Report a write: JSON (the server's object plus where it landed) or
+        the lines plus the mesh it went to.
+
+        Since 0.14.0 (critique C-07) a JSON object gains ``meshId``,
+        ``meshName`` and ``meshSource`` (additive: a key the server's row
+        already has is never replaced) and, when given, ``warnings``. A
+        list result (``channels add-member``) is printed unchanged."""
         if self.json:
-            self.emit(data if data is not None else {})
+            out: Any = data if data is not None else {}
+            if isinstance(out, Mapping):
+                out = dict(out)
+                for key, value in self.landed(data).items():
+                    out.setdefault(key, value)
+                if warnings:
+                    out.setdefault("warnings", list(warnings))
+            self.emit(out)
             return
         self.say(*lines)
-        note = self.mesh_note()
+        note = self.mesh_note(data)
         if note:
             print(note)
 
-    def mesh_note(self) -> str | None:
+    def landed(self, data: Any = None) -> dict[str, Any]:
+        """``{"meshId", "meshName", "meshSource"}``: the mesh a write landed in.
+
+        The WRITTEN ROW's ``meshId`` decides when it has one (meshbook-sdk
+        0.4.4 sets it on every mesh-scoped write result, critique C-01):
+        a channel addressed by id writes in the channel's own mesh, which is
+        not always the client's. Otherwise the mesh the call was sent in
+        (``client.mesh_info()``). ``meshSource`` is the SDK's word for where
+        the mesh came from (``argument`` = --mesh, ``env`` =
+        MESHBOOK_MESH, ``config`` = the saved mesh), or ``item`` when the
+        row's own mesh is not the one in effect."""
+        c = self.client
+        empty: dict[str, Any] = {"meshId": None, "meshName": None, "meshSource": None}
+        try:
+            info: dict[str, Any] = dict(c.mesh_info(lookup=True))
+        except MeshbookError:
+            info = dict(empty)
+        row_mesh = data.get("meshId") if isinstance(data, Mapping) else None
+        if row_mesh and str(row_mesh).lower() != str(info.get("meshId") or "").lower():
+            name = None
+            try:
+                name = c.meshes.resolve(str(row_mesh)).name or None
+            except MeshbookError:
+                name = None
+            return {"meshId": str(row_mesh), "meshName": name, "meshSource": "item"}
+        return info if info.get("meshId") else empty
+
+    def mesh_note(self, data: Any = None) -> str | None:
         """``  mesh: The Tyl Mesh (uuid) [--mesh]`` — which mesh a write went to.
 
         DEV-DEBT §102.1: a script that writes and forgets which mesh is active
         posts into the wrong room. Saying it on every write makes the mistake
-        visible the first time, not the tenth.
+        visible the first time, not the tenth. Since 0.14.0 it is built from
+        the written row's own mesh (critique C-01: a channel addressed by id
+        lands in ITS mesh, and the note used to name the client's).
         """
-        c = self.client
-        try:
-            mid = c.active_mesh_id
-        except MeshbookError:
-            return None
+        info = self.landed(data)
+        mid = info.get("meshId")
         if not mid:
             return None
-        source = source_label(c.mesh_source)
-        name = ""
-        try:
-            name = c.meshes.resolve(mid).name
-        except MeshbookError:
-            name = ""
+        source = source_label(info.get("meshSource"))
+        name = info.get("meshName")
         return f"  mesh: {name} ({mid}) [{source}]" if name else f"  mesh: {mid} [{source}]"
 
     def listing(
@@ -432,6 +685,7 @@ class Ctx:
         paging: str = "offset",
         cursor: str | None = None,
         limit: int | None = None,
+        utc_note: bool = False,
     ) -> int:
         """Print a list result: one JSON envelope, or rows plus "N of TOTAL".
 
@@ -450,6 +704,10 @@ class Ctx:
         ``nextBefore``) or ``"limit"`` (no next page: only a larger
         ``--limit``). The chat routes ignore offset (SDK 0.4.1 refuses it), so
         0.12.0's "more: --offset 20" footer on them pointed at the first page.
+
+        *utc_note* (0.14.0, critique C-13): the rows carry a ``[YYYY-MM-DD
+        HH:MM:SS]`` time column in UTC; a last line says so (human output
+        only; the column itself is unchanged for parsers).
         """
         items = list(rows)
         total = getattr(rows, "total", None)
@@ -490,7 +748,13 @@ class Ctx:
         footer = count_line(len(items), shown_total, offset, more, paging=paging, cursor=cursor)
         if footer and (items or (shown_total or 0) > 0):
             print(footer)
+        if utc_note and items:
+            print(UTC_NOTE)
         return 0
+
+
+#: The line under every listing whose time column is UTC (critique C-13).
+UTC_NOTE = "  (times are UTC)"
 
 
 def count_line(
@@ -588,8 +852,13 @@ def new_client(*, mesh: str | None = None, **kw: Any) -> Client:
 
 
 def ts(value: Any) -> str:
-    """``2026-10-19T07:00:00+00:00`` → ``2026-10-19 07:00:00`` (as sent)."""
-    return str(value or "")[:19].replace("T", " ")
+    """A server time → ``YYYY-MM-DD HH:MM:SS`` in UTC (19 characters).
+
+    0.13.0 cut the first 19 characters of the ISO string, which was UTC only
+    because the server happens to send ``+00:00``. meshbook-sdk's
+    ``times.utc_label`` converts first (critique C-13); the column keeps its
+    width, and every listing that shows it says "times are UTC"."""
+    return times.utc_label(value)
 
 
 def first_line(text: Any, width: int = 200) -> str:
@@ -617,6 +886,29 @@ def split_tags(values: Iterable[str] | None) -> list[str] | None:
     return out
 
 
+def canon_type(choices: Any, flag: str) -> Callable[[str], Any]:
+    """An argparse ``type=`` that matches a value to a server vocabulary the
+    way meshbook-sdk does (``meshbook.vocab.canon``: case, spaces, ``_`` and
+    ``-`` ignored; plural entity names accepted), so ``--status done``
+    means ``Done`` in the CLI exactly as in the SDK and the MCP (critique
+    C-05). An unknown value is argparse's usage error (exit 2, nothing sent)
+    listing the allowed values. *choices*: a vocabulary NAME or a tuple."""
+    import argparse
+
+    from meshbook import vocab
+
+    def convert(value: str) -> Any:
+        try:
+            return vocab.canon(value, choices, flag)
+        except MeshbookError as e:
+            allowed = (e.details or {}).get("allowed") or []
+            raise argparse.ArgumentTypeError(
+                f"{value!r} is not one of {', '.join(map(str, allowed))} (any case)") from None
+
+    convert.__name__ = flag.lstrip("-").replace("-", "_")
+    return convert
+
+
 def need_uuid(value: str, what: str) -> str:
     """Destructive verbs take ids, never names: a fuzzy match must not delete."""
     import uuid
@@ -634,8 +926,18 @@ def need_uuid(value: str, what: str) -> str:
 __all__ = [
     "AGENT_INSTALL",
     "KID_PREFIX",
+    "EXIT_BROKEN_PIPE",
     "EXIT_CODES",
+    "EXIT_INTERNAL",
+    "EXIT_INTERRUPTED",
     "EXIT_NOT_ALL_CONFIRMED",
+    "EXIT_OUTCOME_UNKNOWN",
+    "EXIT_PARTIAL",
+    "UTC_NOTE",
+    "install_log_handler",
+    "install_safe_output",
+    "safe_text",
+    "verbose_requested",
     "HINT_TEXT",
     "CliError",
     "Ctx",

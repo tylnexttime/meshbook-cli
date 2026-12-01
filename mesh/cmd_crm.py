@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from meshbook import UNSET
+from meshbook import UNSET, MeshbookError, vocab
 
-from ._core import CliError, Ctx, need_uuid, split_tags
+from ._core import CliError, Ctx, canon_type, need_uuid, split_tags
 
 # ─── contacts ───────────────────────────────────────────────────────────
 
@@ -25,7 +25,14 @@ def _contact_line(c: dict[str, Any]) -> str:
 
 def cmd_contacts_list(ctx: Ctx) -> int:
     a = ctx.args
-    rows = ctx.client.contacts.list(a.search, limit=a.limit, offset=a.offset)
+    if a.company_id and a.company:
+        raise CliError("bad_argument", "Pass --company or --company-id, not both. Nothing was sent.")
+    # --company / --company-id filter on the contact's primary company (the
+    # server's companyId). --search does NOT search company names on the
+    # server in production on 2026-12-01 (name, email and job title only), so
+    # "who do we know at Acme" is --company Acme (critique C-16).
+    rows = ctx.client.contacts.list(a.search, limit=a.limit, offset=a.offset,
+                                    company_id=a.company_id, company=a.company)
     return ctx.listing(rows, _contact_line, empty="  (no contacts)")
 
 
@@ -92,6 +99,14 @@ def cmd_contacts_delete(ctx: Ctx) -> int:
     return 0
 
 
+def cmd_contacts_restore(ctx: Ctx) -> int:
+    """Undo a soft delete (meshbook-sdk 0.4.4, critique C-11)."""
+    cid = need_uuid(ctx.args.contact_id, "contact id")
+    data = ctx.client.contacts.restore(cid)
+    ctx.wrote(f"Restored contact {cid}", data=data)
+    return 0
+
+
 # ─── companies ──────────────────────────────────────────────────────────
 
 
@@ -144,6 +159,14 @@ def cmd_companies_delete(ctx: Ctx) -> int:
     cid = need_uuid(ctx.args.company_id, "company id")
     data = ctx.client.companies.delete(cid)
     ctx.wrote(f"Deleted company {cid} (soft delete; restorable)", data=data)
+    return 0
+
+
+def cmd_companies_restore(ctx: Ctx) -> int:
+    """Undo a soft delete (meshbook-sdk 0.4.4, critique C-11)."""
+    cid = need_uuid(ctx.args.company_id, "company id")
+    data = ctx.client.companies.restore(cid)
+    ctx.wrote(f"Restored company {cid}", data=data)
     return 0
 
 
@@ -206,46 +229,30 @@ def cmd_custom_fields_list(ctx: Ctx) -> int:
 
 
 #: The server's saved-view modules: the CHECK constraint ck_saved_views_module
-#: (meshbook migrations 0001) and the web app's list pages. Free text on the
-#: wire, so anything else is a 500 on create and an empty list on list.
-SAVED_VIEW_MODULES = ("contacts", "companies", "leads", "projects", "tasks", "calendar",
-                      "activity-log")
+#: (meshbook migrations 0001), from meshbook-sdk's vocabulary (critique C-05:
+#: one list and one matching rule for the SDK, the CLI and the MCP).
+SAVED_VIEW_MODULES = vocab.SAVED_VIEW_MODULES
 
-#: What people type for them. "lead" and "leads" must mean the same thing now
-#: that the filter is real (SDK 0.4.1 sends module=; 0.4.0 sent entityType=,
-#: which the route ignored, so any spelling "worked" and returned every view).
-_MODULE_ALIASES = {
-    "contact": "contacts",
-    "company": "companies",
-    "lead": "leads",
-    "project": "projects",
-    "task": "tasks",
-    "event": "calendar",
-    "events": "calendar",
-    "calendar-event": "calendar",
-    "calendar-events": "calendar",
-    "activity": "activity-log",
-    "activities": "activity-log",
-    "activity-logs": "activity-log",
-    "activitylog": "activity-log",
-}
+#: Spellings the CLI accepted before the SDK's vocabulary existed and the SDK
+#: does not list; kept so a 0.13 script keeps working.
+_MODULE_ALIASES = {"activities": "activity-log"}
 
 
 def saved_view_module(value: str | None) -> str | None:
     """A module as typed (``lead``, ``Leads``, ``activity_log``) → the server's name."""
     if value is None:
         return None
-    key = value.strip().lower().replace("_", "-").replace(" ", "-")
-    if key in SAVED_VIEW_MODULES:
-        return key
-    if key in _MODULE_ALIASES:
-        return _MODULE_ALIASES[key]
-    raise CliError(
-        "bad_argument",
-        f"Unknown saved-view module {value!r}. The server's modules: {', '.join(SAVED_VIEW_MODULES)}.",
-        hint="Singular forms work too (lead, contact, task, event ...).",
-        hint_code="fix_argument",
-    )
+    key = value.strip().lower()
+    try:
+        return str(vocab.canon(_MODULE_ALIASES.get(key, key), "saved_view_module", "--module"))
+    except MeshbookError:
+        raise CliError(
+            "bad_argument",
+            f"Unknown saved-view module {value!r}. The server's modules: "
+            f"{', '.join(SAVED_VIEW_MODULES)}.",
+            hint="Singular forms work too (lead, contact, task, event ...).",
+            hint_code="fix_argument",
+        ) from None
 
 
 def cmd_saved_views_list(ctx: Ctx) -> int:
@@ -299,7 +306,11 @@ def register(sub: Any, add: Any) -> None:
     sc = add(sub, "contacts", help="CRM contacts")
     scs = sc.add_subparsers(dest="contacts_cmd", required=True, metavar="ACTION")
     s = add(scs, "list", help="list contacts")
-    s.add_argument("--search", help="search term")
+    s.add_argument("--search", help="search the display name, email and job title (not the "
+                                    "company: use --company)")
+    s.add_argument("--company", help="only contacts whose primary company is this one "
+                                     "(company id, exact name or website)")
+    s.add_argument("--company-id", help="only contacts whose primary company has this UUID")
     _paging(s)
     s.set_defaults(func=cmd_contacts_list)
     s = add(scs, "show", help="one contact in full")
@@ -317,6 +328,9 @@ def register(sub: Any, add: Any) -> None:
     s = add(scs, "delete", help="soft-delete a contact (by id)")
     s.add_argument("contact_id", help="contact UUID")
     s.set_defaults(func=cmd_contacts_delete)
+    s = add(scs, "restore", help="undo a soft delete (by id)")
+    s.add_argument("contact_id", help="contact UUID")
+    s.set_defaults(func=cmd_contacts_restore)
 
     sco = add(sub, "companies", help="CRM companies")
     scos = sco.add_subparsers(dest="companies_cmd", required=True, metavar="ACTION")
@@ -344,6 +358,9 @@ def register(sub: Any, add: Any) -> None:
     s = add(scos, "delete", help="soft-delete a company (by id)")
     s.add_argument("company_id", help="company UUID")
     s.set_defaults(func=cmd_companies_delete)
+    s = add(scos, "restore", help="undo a soft delete (by id)")
+    s.add_argument("company_id", help="company UUID")
+    s.set_defaults(func=cmd_companies_restore)
 
     sl = add(sub, "leads", help="CRM leads")
     sls = sl.add_subparsers(dest="leads_cmd", required=True, metavar="ACTION")
@@ -373,7 +390,9 @@ def register(sub: Any, add: Any) -> None:
     scf = add(sub, "custom-fields", help="custom field definitions (read)")
     scfs = scf.add_subparsers(dest="custom_fields_cmd", required=True, metavar="ACTION")
     s = add(scfs, "list", help="list custom field definitions")
-    s.add_argument("--entity", help="filter by entity type (contact/company/lead/...)")
+    s.add_argument("--entity", type=canon_type("custom_field_entity", "--entity"),
+                   help="filter by entity type: " + "/".join(vocab.CUSTOM_FIELD_ENTITIES)
+                        + " (plural and any case work too)")
     _paging(s, None)
     s.set_defaults(func=cmd_custom_fields_list)
 

@@ -10,39 +10,21 @@ source checkout, which includes every editable install, pyproject.toml beside
 the package wins. An editable install's metadata is written once, at install
 time, and never follows a version bump: on 22 Oct 2026 the BGGR-K workspace
 venv still reported 0.6.0 while running 0.12.3's code.
+
+Since 0.14.0 the rule itself is meshbook-sdk's ``running_version()``
+(critique C-18: one resolver for the SDK, the CLI and the MCP, instead of
+three copies). ``VERSION_SOURCE`` says which answered: ``checkout``,
+``metadata`` or ``unknown``. The preflight has run before this module is
+imported, so the SDK is there.
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
-_PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
+from meshbook import running_version
 
+_PACKAGE_FILE = Path(__file__).resolve().parent / "__init__.py"
 
-def _checkout_version() -> str | None:
-    """pyproject.toml's version when this package sits in its own source checkout."""
-    try:
-        text = _PYPROJECT.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    if "[project]" not in text:
-        return None
-    project = text.split("[project]", 1)[1].split("\n[", 1)[0]
-    if not re.search(r'^name\s*=\s*"meshbook-cli"\s*$', project, re.M):
-        return None  # some other project's pyproject (e.g. a parent folder)
-    m = re.search(r'^version\s*=\s*"([^"]+)"\s*$', project, re.M)
-    return m.group(1) if m else None
+VERSION, VERSION_SOURCE = running_version("meshbook-cli", _PACKAGE_FILE)
 
-
-def _installed_version() -> str:
-    try:
-        from importlib.metadata import version as _pkg_version
-
-        return _pkg_version("meshbook-cli")
-    except Exception:  # an uninstalled source checkout without a readable pyproject
-        return "0.0.0+uninstalled"
-
-
-VERSION = _checkout_version() or _installed_version()
-
-__all__ = ["VERSION"]
+__all__ = ["VERSION", "VERSION_SOURCE"]

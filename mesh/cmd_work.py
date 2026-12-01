@@ -5,13 +5,22 @@ from __future__ import annotations
 import datetime as _dt
 from typing import Any
 
-from meshbook import UNSET
-from meshbook.resources import PRIORITIES, PROJECT_ROLES, STATUSES, TASK_SORTS
+from meshbook import UNSET, vocab
 
 from . import _when
-from ._core import CliError, Ctx, need_uuid, split_tags
+from ._core import CliError, Ctx, canon_type, need_uuid, split_tags
 
-PROJECT_STATUSES = ("Planning", "Active", "OnHold", "Complete", "Cancelled")
+# The server's vocabularies, from meshbook-sdk (critique C-05): one list for
+# all three clients, matched the SDK's way (`--status done` is Done).
+PRIORITIES = vocab.TASK_PRIORITIES
+STATUSES = vocab.TASK_STATUSES
+TASK_SORTS = vocab.TASK_SORTS
+PROJECT_ROLES = vocab.PROJECT_ROLES
+PROJECT_STATUSES = vocab.PROJECT_STATUSES
+
+_STATUS = canon_type("task_status", "--status")
+_PRIORITY = canon_type("task_priority", "--priority")
+_PROJECT_STATUS = canon_type("project_status", "--status")
 
 # ─── tasks ──────────────────────────────────────────────────────────────
 
@@ -193,6 +202,14 @@ def cmd_tasks_delete(ctx: Ctx) -> int:
     return 0
 
 
+def cmd_tasks_restore(ctx: Ctx) -> int:
+    """Undo a soft delete (meshbook-sdk 0.4.4, critique C-11)."""
+    tid = need_uuid(ctx.args.task_id, "task id")
+    data = ctx.client.tasks.restore(tid)
+    ctx.wrote(f"Restored task {tid}", data=data)
+    return 0
+
+
 def cmd_tasks_log(ctx: Ctx) -> int:
     """Log hours. The date defaults to TODAY ON THIS MACHINE'S CLOCK: 0.11 used
     the UTC date, so a Sydney morning was logged against yesterday."""
@@ -328,14 +345,16 @@ def _paging(s: Any, default: int | None = 50) -> None:
 
 def _task_fields(s: Any, *, update: bool) -> None:
     s.add_argument("--title", required=not update)
-    s.add_argument("--priority", choices=PRIORITIES, help="/".join(PRIORITIES))
+    s.add_argument("--priority", type=_PRIORITY, choices=PRIORITIES,
+                   help="/".join(PRIORITIES) + " (any case)")
     s.add_argument("--description", help='free text' + (' ("" clears)' if update else ""))
     s.add_argument("--due", help="YYYY-MM-DD (a date) or 'YYYY-MM-DD HH:MM' (local time, or --tz)")
     s.add_argument("--assignee", help="@username, display name, or UUID")
     s.add_argument("--tags", action="append", metavar="A,B",
                    help="tags to add, comma-separated (repeatable)")
     s.add_argument("--parent", help="parent task UUID (makes this a subtask)")
-    s.add_argument("--status", choices=STATUSES, help="/".join(STATUSES))
+    s.add_argument("--status", type=_STATUS, choices=STATUSES,
+                   help="/".join(STATUSES) + " (any case; 'done' is Done)")
     s.add_argument("--tz", help="IANA zone for a --due time without an offset (default: local)")
 
 
@@ -347,10 +366,12 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("--project", help="project name, code, or UUID")
     s.add_argument("--assignee", help="@username, display name, or UUID")
     s.add_argument("--mine", action="store_true", help="tasks assigned to you")
-    s.add_argument("--status", choices=STATUSES, help="filter by status")
+    s.add_argument("--status", type=_STATUS, choices=STATUSES,
+                   help="filter by status (any case; 'done' is Done)")
     s.add_argument("--search", help="search term")
-    s.add_argument("--sort", choices=TASK_SORTS,
-                   help="due (undated last) / priority (Urgent first) / created / title; "
+    s.add_argument("--sort", type=str.lower, choices=TASK_SORTS,
+                   help="the server's order: due (by due date, then due time; undated last) / "
+                        "priority (Urgent first, then due date) / created / title; "
                         "'-' reverses")
     s.set_defaults(func=cmd_tasks_list)
     s = add(sts, "show", help="one task in full")
@@ -368,12 +389,15 @@ def register(sub: Any, add: Any) -> None:
     s.set_defaults(func=cmd_tasks_update)
     s = add(sts, "complete", help="mark a task done (or another terminal status)")
     s.add_argument("task_id", help="task UUID")
-    s.add_argument("--status", default="Done", choices=STATUSES,
-                   help="status to set (default Done; e.g. Cancelled)")
+    s.add_argument("--status", default="Done", type=_STATUS, choices=STATUSES,
+                   help="status to set (default Done; e.g. Cancelled; any case)")
     s.set_defaults(func=cmd_tasks_complete)
     s = add(sts, "delete", help="soft-delete a task (by id)")
     s.add_argument("task_id", help="task UUID")
     s.set_defaults(func=cmd_tasks_delete)
+    s = add(sts, "restore", help="undo a soft delete (by id)")
+    s.add_argument("task_id", help="task UUID")
+    s.set_defaults(func=cmd_tasks_restore)
     s = add(sts, "log", help="log hours against a task (time tracking)")
     s.add_argument("task_id", help="task UUID")
     s.add_argument("--hours", type=float, required=True, help="hours worked (0 < h <= 24)")
@@ -386,7 +410,8 @@ def register(sub: Any, add: Any) -> None:
     s = add(sps, "list", help="list projects")
     _paging(s)
     s.add_argument("--portfolio", help="filter by portfolio UUID")
-    s.add_argument("--status", choices=("active", "completed"),
+    s.add_argument("--status", type=canon_type("project_status_filter", "--status"),
+                   choices=vocab.PROJECT_STATUS_FILTERS,
                    help="active = Planning/Active/OnHold; completed = Complete/Cancelled")
     s.add_argument("--search", help="search name, code, description")
     s.set_defaults(func=cmd_projects_list)
@@ -399,14 +424,14 @@ def register(sub: Any, add: Any) -> None:
     s.add_argument("--description")
     s.add_argument("--portfolio", help="portfolio UUID")
     s.add_argument("--owner", help="@username, display name, or UUID (default: you)")
-    s.add_argument("--status", choices=PROJECT_STATUSES)
+    s.add_argument("--status", type=_PROJECT_STATUS, choices=PROJECT_STATUSES)
     s.set_defaults(func=cmd_projects_create)
     s = add(sps, "update", help="edit a project (only the flags you pass are changed)")
     s.add_argument("project", help="project name, code, or UUID")
     s.add_argument("--name")
     s.add_argument("--code", help='short code ("" clears)')
     s.add_argument("--description", help='("" clears)')
-    s.add_argument("--status", choices=PROJECT_STATUSES)
+    s.add_argument("--status", type=_PROJECT_STATUS, choices=PROJECT_STATUSES)
     s.add_argument("--owner", help='@username, display name, or UUID ("" clears)')
     s.add_argument("--start-date", help='YYYY-MM-DD ("" clears)')
     s.add_argument("--target-end-date", help='YYYY-MM-DD ("" clears)')
@@ -427,7 +452,8 @@ def register(sub: Any, add: Any) -> None:
     s = add(spms, "add", help="add a mesh member to a project (idempotent)")
     s.add_argument("project", help="project name, code, or UUID")
     s.add_argument("user", help="@username, display name, or UUID")
-    s.add_argument("--role", default="Member", choices=PROJECT_ROLES, help="default Member")
+    s.add_argument("--role", default="Member", type=canon_type("project_role", "--role"),
+                   choices=PROJECT_ROLES, help="default Member (any case)")
     s.set_defaults(func=cmd_projects_member_add)
     s = add(spms, "remove", help="remove a member from a project")
     s.add_argument("project", help="project name, code, or UUID")
