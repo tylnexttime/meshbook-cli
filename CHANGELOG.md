@@ -4,6 +4,214 @@ All notable changes to `meshbook-cli` are documented here. The format follows [K
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-01
+
+The CLI half of the client critique of 2026-12-01 (39 items over the SDK,
+the CLI and the MCP server; this release does the CLI part of every item
+that has one). Built on meshbook-sdk 0.4.4, which carries the shared halves:
+the vocabularies, the channel mesh check, credential_status(), the event
+rules, the UTC labels and the exit-code facts. Mostly additive; the
+exceptions are listed under **Changed behaviour** and **Removed**, each with
+what a script should do.
+
+**Rollback:** `pip install "meshbook-cli==0.13.0"` (it runs on meshbook-sdk
+0.4.3 or 0.4.4). Nothing local needs cleaning up: 0.14.0 writes nothing new
+to the config directory (`mesh logout --bearer` removes the `token` key,
+which `mesh login` puts back). Publish meshbook-sdk 0.4.4 first: this
+release cannot install without it.
+
+### Changed behaviour (what a script can notice)
+
+- **Chat reads are oldest first in every client: `channels read --json` and
+  `dm read --json` `items` order is REVERSED from 0.13.0.** The server has
+  always answered the newest page oldest first; 0.13.0 reversed that page
+  again (believing it came newest first), so it printed newest first under
+  an "oldest first" header and `items[-1]` was the OLDEST message while
+  meshbook-mcp and the SDK said the opposite (critique C-02). Now
+  `items[-1]` (and the last human line) is the latest, as in `chat list`,
+  the SDK and the MCP. *Why this is an exception to "additive only":* the
+  old order was a bug that contradicted the CLI's own header and the other
+  two clients, and every consumer reading "the latest message" got the
+  oldest; keeping it would keep that bug. *What to do:* a script that took
+  `items[0]` as the latest from `channels read` / `dm read` must take
+  `items[-1]` (or sort by `createdAt`). `chat list` did not change.
+- **Exit codes** (critique C-17; README "Exit codes" has the table):
+  - **2 instead of 1** for every refusal meshbook-sdk raises before a write
+    reaches the server (`NOTHING_SENT_CODES`): an unknown or ambiguous
+    `--mesh` name (`mesh_not_found`, `mesh_ambiguous`), member, contact,
+    company, project, channel or stage name (`*_not_found`, `*_ambiguous`),
+    a duplicate event, `not_channel_message`, `pending_key`,
+    `bad_agent_key`, and the new `mesh_mismatch`. They read as server
+    outages before. *Do:* treat 2 as "fix the command", not "retry".
+  - **5 (new): outcome unknown.** A write whose answer was lost after it
+    was sent, or answered without the written row's id (`hintCode`
+    `check_before_retry`), was exit 1, so a job that retried on 1 could
+    post twice. *Do:* on 5, check (list / show) before running it again.
+  - **4 for `partial_write`** (critique C-15): `tasks create/update` and
+    `contacts create/update` with `--tags`, where the row was written but a
+    tag was not attached. 0.13.0 exited 1 WITHOUT the new row's id, inviting
+    a duplicate create. stdout now carries the written row (its id, and
+    `tagErrors` under `--json`). *Do:* never re-run the create; attach the
+    missing tags to the printed id.
+  - **70 (new): an unexpected error inside the CLI** is an `internal_error`
+    envelope (JSON on stderr under `--json`) naming the exception type and
+    where it happened, instead of a Python traceback with exit 1.
+    `--verbose` prints the traceback.
+  - **141 (new): stdout closed by its reader** (`mesh chat list | head -3`)
+    ends quietly, instead of a BrokenPipeError traceback with exit 1.
+- **`mesh agent revoke` needs `--yes`** (critique C-28), like
+  `agent discard` and `notifications dismiss`. Without it: exit 2,
+  `hintCode` `confirm_irreversible`, nothing sent. *Do:* add `--yes`.
+- **`members leave`, `members remove`, `members set-role` print the target
+  mesh** (and the member a name matched) on stderr before sending, and
+  **warn without `--yes`** (critique C-10). They still act in 0.14.0; **from
+  0.15.0 they will refuse without `--yes`** (exit 2, nothing sent).
+  `--json` output gains a `warnings` list. *Do:* add `--yes` (and
+  `--mesh NAME`) to scripts now.
+- **Vocabulary values are matched in any case**, the meshbook-sdk way
+  (critique C-05): `--status done` is `Done`, `--status "in progress"` is
+  `InProgress`, `--priority urgent`, `projects list --status Active` is the
+  `active` filter, `custom-fields list --entity contacts` is `contact`,
+  `members set-role @x Reader`. 0.13.0 refused these (exit 2) or, for
+  `custom-fields --entity`, sent them as typed and matched nothing. An
+  unknown value is still exit 2, now listing the allowed values.
+- **A channel addressed by UUID from another mesh is refused** (critique
+  C-01): with a mesh in effect (`--mesh`, `MESHBOOK_MESH` or the saved
+  mesh) that is not the channel's, `channels read/post/members/add-member/
+  remove-member` refuse with `mesh_mismatch` (exit 2, nothing sent) instead
+  of acting in the channel's mesh while the note named the other one. Each
+  such channel is read once (`GET /api/channels/{id}`) to learn its mesh.
+- **`mesh login` failures keep their own error** (critique C-25): only a
+  401/403 is `token_rejected`; a network failure is `network_error` (exit 1)
+  and says so. The empty-stdin error is `bad_argument` (exit 2) and points
+  to `--token-stdin` / `MESHBOOK_TOKEN`, no longer to `--token`. `--token`
+  still works and prints a warning on stderr (`warnings` under `--json`).
+  `mesh login` with no flag now uses `MESHBOOK_TOKEN` when it is set,
+  before prompting.
+- **New stderr lines** (critique C-21, C-39): meshbook-sdk's warnings (the
+  agent lane falling back to the stored bearer) are printed as
+  `meshbook: warning: ...`, and under `--json` as one JSON object per line,
+  `{"log": {"level", "logger", "message"}}`. A script that parses stderr
+  should read the LAST line for the error envelope, or skip lines with a
+  `log` key. stdout is unaffected.
+- **Human output only** (no `--json` change): chat and notification times
+  are converted to UTC before printing (the column width is unchanged; they
+  were UTC already in practice) and each such listing ends with a
+  `(times are UTC)` line (critique C-13); terminal control characters in
+  text from other members are printed as visible escapes such as `\x1b`
+  (critique C-24); the `channels read` header and `dm read` header say the
+  last line is the latest; `mesh doctor` and `mesh whoami` print more lines.
+
+### Removed
+
+- **The `members` key on `mesh members list --json`** (0.12.1's name for
+  `items`, the same list), deprecated in 0.12.3 and announced for removal
+  (moved from 0.13.0 to this release; DEV-DEBT §106). *Do:* read `.items`.
+  No listing carries a legacy key now.
+
+### Added
+
+- **Every `--json` write says where it landed** (critique C-07): additive
+  `meshId`, `meshName` and `meshSource` keys (`argument` = `--mesh`, `env`
+  = `MESHBOOK_MESH`, `config` = the saved mesh, `item` = the item's own
+  mesh). A key the server's row has is never replaced. The human `mesh:`
+  note is built from the WRITTEN row's mesh (critique C-01: it named the
+  client's mesh). `channels read` and `dm read` envelopes gain `meshId` and
+  `channelId`.
+- **`mesh doctor` proves the agent lane** (critique C-08): it mints one
+  token and reports `agentLane` (`ok`, `failed`, `not_configured`),
+  `agentError`, `agentKey`, `bearerStored`, `bearerFallback`,
+  `credentialUsed` (what its `/api/me` check actually used: `agent`,
+  `bearer`, `bearer_fallback`) and `warnings`. A fallback is a warning that
+  says NOT to revoke the bearer, not a non-zero exit. It also reports
+  `versionSource` / `sdkVersionSource`, `configDir`, `configDirFromEnv` and
+  `tokenFromEnv` (presence only).
+- **`mesh logout --bearer`** and **`mesh login --agent --drop-bearer`**
+  (critique C-29, DEV-DEBT §93): remove the stored long-lived bearer once
+  the agent lane is proven (meshbook-sdk's `agent.drop_bearer()` mints and
+  resolves the seat first; if that fails, nothing changes). Doctor suggests
+  it when the lane works and a bearer is still stored.
+- **`mesh login --token-stdin`** and `MESHBOOK_TOKEN` for login (critique
+  C-25).
+- **`--verbose`** (anywhere on the line) and **`MESH_DEBUG=1`**: one line
+  per request on stderr (method, path, query parameter NAMES, mesh header,
+  credential lane, status, time) and each retry sleep; never a token,
+  header value, query value or body (critique C-21).
+- **`contacts list --company NAME` / `--company-id ID`** (critique C-16): the
+  server's `companyId` filter. `--search` does not search company names on
+  the server in production; the help now says so.
+- **The verbs meshbook-sdk 0.4.4 added** (critique C-11): `chat edit ID
+  TEXT` and `chat delete ID` (your own message; any as a mesh admin),
+  `channels mark-read CH`, `tasks restore ID`, `contacts restore ID`,
+  `companies restore ID` (undo a soft delete), and `notes list|add|update|
+  delete` on any entity.
+- **`channels reply --channel CH`**: posts the reply straight into the
+  parent's channel, without the parent read the production server of
+  2026-12-01 fails on.
+- `mesh whoami` prints `signed in from: <config dir>` and says when
+  `MESHBOOK_CONFIG_DIR` or `MESHBOOK_TOKEN` chose the seat; `--json` gains
+  `configDir`, `configDirFromEnv`, `tokenFromEnv` (critique C-37).
+
+### Fixed
+
+- `mesh agent revoke --purge-local` names every file it deleted (the key,
+  the bundle, their `.bak` copies and a `.pending` pair) and any it could
+  not; it said "deleted the local key" while `.bak` copies stayed (critique
+  C-26, via meshbook-sdk 0.4.4).
+- `chat unreact` no longer prints `{"ok": true}` when the server's answer
+  is empty (an outcome the CLI made up, critique C-12): that is now
+  `bad_response`, exit 5.
+- A `--before` page that fails with HTTP 500 (a known server defect in
+  production on 2026-12-01, fixed by a later server deploy) says so and that
+  the newest page works (`hintCode` `before_cursor_failed`, critique C-06).
+- All-day event ends and `events update --start` kept lengths are
+  meshbook-sdk's calendar arithmetic (critique C-14): an all-day event on
+  the day Sydney's DST starts ended at 01:00 the next day; a timed event
+  moved across a DST change with `--tz` lost or gained an hour.
+- Times with a compact offset (`+1100`, `+11`) are accepted on Python 3.10
+  (critique C-34).
+- The version shown by `mesh --version`, `mesh doctor` and the User-Agent
+  comes from meshbook-sdk's `running_version()` (critique C-18), and the
+  preflight checks the SDK by its `FEATURES` and both ends of the
+  supported range: a correct editable SDK with stale install metadata is no
+  longer refused with exit 3, and an SDK of 0.5 or later is named.
+- `tasks list --sort` help describes the server's order (the SDK no longer
+  re-sorts the page by a different rule, critique C-33).
+
+### Documentation
+
+- README: the multi-identity warning (`MESHBOOK_CONFIG_DIR`) is in the
+  Quickstart (critique C-37); the bearer is revoked only once doctor shows
+  `agent lane: ok`, never on `bearer fallback` (critique C-08); the saved
+  mesh is shared by every process on a config directory and unattended jobs
+  should pass `--mesh` (critique C-07); one exit-code table; a Windows shells
+  section (`MSYS_NO_PATHCONV=1`, PowerShell and cmd quoting, critique C-34);
+  a Diagnostics section; stale lines fixed (the SDK range, the notification
+  `updated: true` wording, `tzdata`, critique C-19).
+- `docs/onboarding/task-template-non-human.md` rewritten around `mesh` verbs:
+  no curl, cookie jars, browser login or internal file paths, which also
+  shipped in the sdist (critique C-20).
+- `RELEASING.md`: the order (SDK first), the snapshot re-pin, PyPI
+  verification, the per-bench rollout and doctor check, rollback (critique
+  C-31).
+
+### Contract, CI and release
+
+- The pinned OpenAPI snapshot is meshbook-sdk 0.4.4's, byte for byte (server
+  main 19e0b41, production on 2026-12-01; its provenance names the source
+  relative to the repo, no developer path). The test suite now checks every
+  query parameter NAME and top-level body key the CLI sends against it; the
+  fake used to ignore the query string (critique C-09, C-31).
+- CI: workflow-level `permissions: contents: read`; a `lowest` job at
+  exactly `meshbook-sdk==0.4.4`; an `sdk-main` job against the SDK's main
+  branch that also checks the two snapshots are identical; build once, smoke
+  test the wheel in a clean venv, publish exactly that artefact; refuse a
+  snapshot older than 45 days at release (critique C-30, C-31). Actions are
+  still pinned by major tag: their SHAs were not looked up offline
+  (RELEASING.md says how).
+- **Depends on `meshbook-sdk>=0.4.4,<0.5`** (runtime, `[agent]`, `[dev]`, and
+  the preflight).
+
 ## [0.13.0] — 2026-11-24
 
 The notification write verbs (meshbook DEV-DEBT §106). Built on
